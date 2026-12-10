@@ -9,3 +9,5 @@ dist
 tests
 deploy
 plugins
+AGENTS.md
+CLAUDE.md
