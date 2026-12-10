@@ -23,6 +23,17 @@ REQUIRED_TABLES = {
 }
 
 
+def _name_list(value):
+    """将标量或序列配置字段统一规范化为字符串列表。"""
+    if isinstance(value, (list, tuple)):
+        values = value
+    elif value is None or value == "":
+        values = []
+    else:
+        values = [value]
+    return [str(item) for item in values if item is not None and item != ""]
+
+
 def validate(data_dir):
     data_dir = Path(data_dir)
     errors = []
@@ -45,7 +56,7 @@ def validate(data_dir):
         errors.append("duplicate route ids")
     known_channels = set(channel_names)
     for route in routes:
-        missing = set(route.get("channel_name") or []) - known_channels
+        missing = set(_name_list(route.get("channel_name"))) - known_channels
         if missing:
             errors.append(f"route {route.get('route_id')} references missing channels: {sorted(missing)}")
     if not db_path.exists():

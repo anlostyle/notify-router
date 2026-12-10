@@ -143,8 +143,22 @@ def prepare_db(db_path: Path):
         )
         db.execute(
             """UPDATE monitors SET status='healthy'
-               WHERE provider='pve' AND status='error' AND
-                 (lower(summary) LIKE '%successful%' OR lower(summary) LIKE '% success%' OR lower(summary) LIKE '% ok%')"""
+               WHERE provider='pve' AND status='error'
+                 AND lower(summary) NOT LIKE '%failed%'
+                 AND lower(summary) NOT LIKE '%failure%'
+                 AND lower(summary) NOT LIKE '%error%'
+                 AND lower(summary) NOT LIKE '%aborted%'
+                 AND lower(summary) NOT LIKE '%timeout%'
+                 AND (
+                   lower(summary) LIKE '%successful%'
+                   OR lower(summary) LIKE '% success%'
+                   OR lower(summary) LIKE '% ok%'
+                   OR lower(summary) LIKE '% ok'
+                   OR lower(summary) LIKE '%：ok'
+                   OR lower(summary) LIKE '%：ok %'
+                   OR lower(summary) LIKE '%:ok'
+                   OR lower(summary) LIKE '%:ok %'
+                 )"""
         )
         db.execute(
             """UPDATE platform_events SET status='resolved'
