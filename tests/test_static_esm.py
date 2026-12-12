@@ -2,6 +2,7 @@ import importlib
 import re
 import shutil
 import subprocess
+import tomllib
 from importlib.resources import files
 from pathlib import Path
 
@@ -156,3 +157,23 @@ def test_all_static_js_files_pass_node_syntax_check():
     for js_file in _all_js_files(static_root):
         result = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
         assert result.returncode == 0, f"{js_file.relative_to(static_root)} 语法校验失败:\n{result.stderr}"
+
+
+def test_pyproject_package_data_covers_all_static_assets():
+    repo_root = Path(__file__).parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    patterns = pyproject.get("tool", {}).get("setuptools", {}).get("package-data", {}).get("notifyhub", [])
+    assert patterns, "pyproject.toml 缺少 [tool.setuptools.package-data].notifyhub 配置"
+
+    pkg_root = (repo_root / "src" / "notifyhub").resolve()
+    matched_files: set[Path] = set()
+    for pattern in patterns:
+        for matched in pkg_root.glob(pattern):
+            if matched.is_file():
+                matched_files.add(matched.resolve())
+
+    expected_files = {p.resolve() for p in (pkg_root / "static").rglob("*") if p.is_file()}
+    expected_files.add((pkg_root / "emby_templates.json").resolve())
+
+    missing = sorted(str(p.relative_to(pkg_root)) for p in (expected_files - matched_files))
+    assert not missing, f"pyproject.toml package-data 遗漏以下静态/模板资产: {missing}"

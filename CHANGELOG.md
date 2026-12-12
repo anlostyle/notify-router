@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.0 - 2026-12-12
+
+### 升级与迁移说明
+- 保持现有 `/data` 目录结构、`config.json`、`notify_template.json`、`appearance.json` 与对外 Webhook / 管理 API 向后兼容。
+- 首次升级启动时自动对 `db/main.db` 执行版本化迁移（`schema_migrations` 表与 `PRAGMA user_version` 升至 v2，`plugins.config` 迁移为标准 JSON 文本）；迁移前通过跨进程文件锁与 SQLite Online Backup 在 `db/` 目录自动生成权限为 `0600` 的可回滚备份（保留最近 5 份），异常旧配置无损保留为 `{"_legacy_raw": "..."}`，待投递与重试队列零丢失，重复启动幂等。
+- 第三方插件数据目录自动迁移至受隔离的每插件独立沙箱目录 `/data/plugin-sandbox/<plugin_id>`（`0700`），保留旧 `conf/<plugin_id>` 幂等迁移；如依赖旧版直连主 SQLite 库的非标准插件，需改用官方 SDK / Host UDS IPC 接口。
+- 如启用更严格的插件源防篡改策略，可按需配置环境变量 `PLUGIN_STORE_REQUIRE_SHA256=1`。
+
+### 架构与存储
+- 拆解核心存储为 `notifyhub.store` 分域仓储包（保留 `Store` 门面兼容），拆解 `main.py` 为应用工厂（`app_factory.py`）、鉴权服务（`auth.py`）与分域路由（`routers/*`）。
+- 落地 SQLite 版本化迁移引擎与 `plugins.config` JSON 化，新增 0.6.21 旧版数据卷夹具与零丢数回归基准；修复旧版数据校验工具对标量通道绑定的误报及 PVE 监控自愈匹配边界。
+
+### 插件安全隔离与监管
+- 落地渐进式 Host UDS IPC 最小权限隔离（`host-ipc.sock` `0600` + 每 Worker 随机令牌鉴权 `X-Plugin-Token` 与 `IPCStoreClient`），第三方插件 Worker 不再直连主库或直接读取渠道密钥。
+- 移除 `SIGSTOP`/`SIGCONT` 信号暂停方式，改为 APScheduler 优雅暂停/恢复与锁保护串行热切换，新增 Watchdog 退避自动重启与熔断机制；`GET /api/admin/plugins` 增量透出 `health_status`、`restart_count` 与 `last_error`。
+- 插件商店 `schema_version: 1` 增量支持 `sha256`（归档字节）与 `content_sha256`（确定性目录树哈希）及 `min_core_version`，官方 `plugin-store.json` 固定提交并补齐目录树哈希；归档解压拦截 `.pyc`/`.pyo`/`__pycache__`/`.git`/`plugin_state.json` 并跳过 `.DS_Store`。
+
+### 管理控制台前端与交互
+- 零构建重构管理后台为原生 ES Modules（`app.js`、`js/core/*`、`js/components/*`、`js/pages/*` 共 10 个独立页面模块），移除旧单体过渡模块，静态资源启用 `Cache-Control: no-cache` + `ETag`/`304` 协商缓存。
+- 插件管理页与插件日志弹窗新增四态健康/熔断徽章（运行中 / 重启中 / 已熔断 / 已停止）、重启计数标签以及 `last_error` 摘要与顶部完整横幅展示。
+
+### 工程化与发版守门
+- 完善发版版本/锁文件一致性单测、静态 ESM 依赖图守门、以及 CI 发版前强制校验流程；修复 setuptools `package-data` 递归打包以完整包含嵌套 ESM 前端资产。
+
 ## 0.6.21 - 2026-10-10
 
 - 插件接口 `/api/plugins/<插件>/...` 默认需要管理后台登录（会话 Cookie 或 HTTP Basic）。插件可以在 manifest 的 `public_paths` 里声明公开地址；未声明时只有企业微信回调 `chat` 公开。未登录的浏览器打开插件页面会跳回管理后台。
