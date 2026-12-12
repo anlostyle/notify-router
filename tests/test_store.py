@@ -74,7 +74,7 @@ def test_plugin_config_uses_existing_table_shape(tmp_path):
     assert store.get_plugin_config("demo") == {"token": "value"}
     with store.connect() as db:
         raw = db.execute("SELECT config FROM plugins WHERE plugin_id='demo'").fetchone()[0]
-    assert raw == "{'token': 'value'}"
+    assert raw == '{"token": "value"}'
 
 
 def test_plugin_config_reads_legacy_python_literal(tmp_path):
