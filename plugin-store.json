@@ -10,7 +10,8 @@
       "description": "采集白菜云订阅用量，在监控中心展示状态并发送每日流量报告。",
       "author": "Codex",
       "archive_url": "https://github.com/anlostyle/notify-router/archive/6c0af05fce2d561df28ff97e73347fcfa87f544a.zip",
-      "subdir": "notify-router-6c0af05fce2d561df28ff97e73347fcfa87f544a/plugins/baiyun_traffic"
+      "subdir": "notify-router-6c0af05fce2d561df28ff97e73347fcfa87f544a/plugins/baiyun_traffic",
+      "content_sha256": "910131e1ce47d07c883189e7936d19d5bd85aae6d9c813b5804716a62595c573"
     },
     {
       "id": "TGForwardBot",
@@ -18,8 +19,9 @@
       "version": "0.0.1",
       "description": "将 Telegram 私聊消息转发到 Notify Router。",
       "author": "htnanako",
-      "archive_url": "https://github.com/anlostyle/notify-router/archive/refs/heads/master.zip",
-      "subdir": "notify-router-master/plugins/TGForwardBot"
+      "archive_url": "https://github.com/anlostyle/notify-router/archive/80ec46daaaca7623de6d8ae187f0404c482078aa.zip",
+      "subdir": "notify-router-80ec46daaaca7623de6d8ae187f0404c482078aa/plugins/TGForwardBot",
+      "content_sha256": "3ea1d17f502d7b878b2608345ed3151f43468808169185f6a6ad6a3412f62ffb"
     },
     {
       "id": "nextfind_assistant",
@@ -27,8 +29,9 @@
       "version": "0.2.0",
       "description": "通过企业微信搜索、查看、订阅和转存 NextFind 资源。",
       "author": "Codex",
-      "archive_url": "https://github.com/anlostyle/notify-router/archive/refs/heads/master.zip",
-      "subdir": "notify-router-master/plugins/nextfind_assistant"
+      "archive_url": "https://github.com/anlostyle/notify-router/archive/80ec46daaaca7623de6d8ae187f0404c482078aa.zip",
+      "subdir": "notify-router-80ec46daaaca7623de6d8ae187f0404c482078aa/plugins/nextfind_assistant",
+      "content_sha256": "c352d283d5915d8f73c186ccd17d9450750f74da7978a69d1a864dacdb0c56de"
     },
     {
       "id": "ndu_monitor",
@@ -36,8 +39,9 @@
       "version": "0.1.0",
       "description": "监控 DockerHub 镜像和 GitHub Release，并发送更新通知。",
       "author": "Codex",
-      "archive_url": "https://github.com/anlostyle/notify-router/archive/refs/heads/master.zip",
-      "subdir": "notify-router-master/plugins/ndu_monitor"
+      "archive_url": "https://github.com/anlostyle/notify-router/archive/80ec46daaaca7623de6d8ae187f0404c482078aa.zip",
+      "subdir": "notify-router-80ec46daaaca7623de6d8ae187f0404c482078aa/plugins/ndu_monitor",
+      "content_sha256": "c777a90cbeb04f5b2a42d9f51a75ecdda3b2a77e8d61edff45abf107168fadcd"
     },
     {
       "id": "nsrss",
@@ -45,8 +49,9 @@
       "version": "0.0.2",
       "description": "监控 NodeSeek 和 DeepFlood RSS 关键词。",
       "author": "htnanako",
-      "archive_url": "https://github.com/anlostyle/notify-router/archive/refs/heads/master.zip",
-      "subdir": "notify-router-master/plugins/nsrss"
+      "archive_url": "https://github.com/anlostyle/notify-router/archive/80ec46daaaca7623de6d8ae187f0404c482078aa.zip",
+      "subdir": "notify-router-80ec46daaaca7623de6d8ae187f0404c482078aa/plugins/nsrss",
+      "content_sha256": "590ac2e4235d338699e424d92672549a20ebb68db8ca6bab86722928277dd5c3"
     },
     {
       "id": "reminder",
@@ -54,8 +59,9 @@
       "version": "0.1.0",
       "description": "管理一次性、循环提醒和订阅到期提醒。",
       "author": "htnanako",
-      "archive_url": "https://github.com/anlostyle/notify-router/archive/refs/heads/master.zip",
-      "subdir": "notify-router-master/plugins/reminder"
+      "archive_url": "https://github.com/anlostyle/notify-router/archive/80ec46daaaca7623de6d8ae187f0404c482078aa.zip",
+      "subdir": "notify-router-80ec46daaaca7623de6d8ae187f0404c482078aa/plugins/reminder",
+      "content_sha256": "7986218d4404a950beb575a7c2e07e2049c9d59899e997c09e7f9e639896a0ba"
     },
     {
       "id": "wx-media302-save",
@@ -63,8 +69,9 @@
       "version": "0.0.2",
       "description": "通过企业微信接入 Media302 进行 115 资源转存。",
       "author": "Qoo",
-      "archive_url": "https://github.com/anlostyle/notify-router/archive/refs/heads/master.zip",
-      "subdir": "notify-router-master/plugins/wx-media302-save"
+      "archive_url": "https://github.com/anlostyle/notify-router/archive/80ec46daaaca7623de6d8ae187f0404c482078aa.zip",
+      "subdir": "notify-router-80ec46daaaca7623de6d8ae187f0404c482078aa/plugins/wx-media302-save",
+      "content_sha256": "322234f02a93b8bbcd664aaa5f2907d58092abc89a4a3b6a1d141f9509c1fec1"
     },
     {
       "id": "wx-flowlink-save",
@@ -73,7 +80,8 @@
       "description": "支持企业微信和快捷指令接收 115 分享，并交给 FlowLink 自动转存整理。",
       "author": "Codex",
       "archive_url": "https://github.com/anlostyle/notify-router/archive/70c7093b500d3a5b9bfbc59f16a574da9b197c2a.zip",
-      "subdir": "notify-router-70c7093b500d3a5b9bfbc59f16a574da9b197c2a/plugins/wx_flowlink_save"
+      "subdir": "notify-router-70c7093b500d3a5b9bfbc59f16a574da9b197c2a/plugins/wx_flowlink_save",
+      "content_sha256": "2c6593f6a2eff1bc5424ba14c29d9232e5bb390f10fc00a9e8ec32f2d7f5ae73"
     },
     {
       "id": "wx-nullbr",
@@ -81,8 +89,9 @@
       "version": "0.0.1",
       "description": "通过企业微信接入 Nullbr 搜索并使用 Media302 转存。",
       "author": "htnanako",
-      "archive_url": "https://github.com/anlostyle/notify-router/archive/refs/heads/master.zip",
-      "subdir": "notify-router-master/plugins/wx-nullbr"
+      "archive_url": "https://github.com/anlostyle/notify-router/archive/80ec46daaaca7623de6d8ae187f0404c482078aa.zip",
+      "subdir": "notify-router-80ec46daaaca7623de6d8ae187f0404c482078aa/plugins/wx-nullbr",
+      "content_sha256": "35e7e9915ec75fe2966f2cc462299c48f0e05399a55970c30970090f3e9f4c5e"
     },
     {
       "id": "wx-nextemby-card",
@@ -91,7 +100,8 @@
       "description": "通过企业微信让 NextEmby 生成邀请卡密，并回复可直接转发的注册信息。",
       "author": "Claude",
       "archive_url": "https://github.com/anlostyle/notify-router/archive/d0ddbda01cb3c62e30933884b6e96041dc19db8e.zip",
-      "subdir": "notify-router-d0ddbda01cb3c62e30933884b6e96041dc19db8e/plugins/wx_nextemby_card"
+      "subdir": "notify-router-d0ddbda01cb3c62e30933884b6e96041dc19db8e/plugins/wx_nextemby_card",
+      "content_sha256": "dae0b25056cb79d60617dfdf7c59536671a92357953bcefbb46b2d25243c79fb"
     }
   ]
 }

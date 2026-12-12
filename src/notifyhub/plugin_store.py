@@ -1,5 +1,8 @@
+import hashlib
+import hmac
 import ipaddress
 import json
+import os
 import re
 import shutil
 import socket
@@ -11,12 +14,69 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+import notifyhub
+from .store.common import enabled
+
 
 PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+MIN_CORE_VERSION_RE = re.compile(r"^[vV]?\d+(?:\.\d+)*(?:[A-Za-z]+[0-9A-Za-z]*|(?:[-_][0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?$")
+IGNORED_DIR_PARTS = {"__pycache__", ".git", ".DS_Store"}
+IGNORED_FILE_NAMES = {".DS_Store", "plugin_state.json"}
+IGNORED_FILE_SUFFIXES = (".pyc", ".pyo")
 MAX_INDEX_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_UNPACKED_BYTES = 50 * 1024 * 1024
 MAX_PLUGIN_FILES = 500
+
+
+def compute_directory_sha256(directory: Path) -> str:
+    """计算插件目录规范化内容树的确定性 SHA-256 摘要。"""
+    root = Path(directory)
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError("插件目录无效")
+    entries: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name not in IGNORED_DIR_PARTS and not (current / name).is_symlink()
+        )
+        for filename in filenames:
+            file_path = current / filename
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            if filename in IGNORED_FILE_NAMES or filename.endswith(IGNORED_FILE_SUFFIXES):
+                continue
+            rel = file_path.relative_to(root)
+            if any(part in IGNORED_DIR_PARTS for part in rel.parts):
+                continue
+            entries.append((rel.as_posix(), file_path))
+    entries.sort(key=lambda item: item[0])
+    hasher = hashlib.sha256()
+    for rel_posix, file_path in entries:
+        file_digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        hasher.update(f"{rel_posix}\0{file_digest}\n".encode("utf-8"))
+    return hasher.hexdigest()
+
+
+def _validate_sha256_field(item: dict, field: str, plugin_id: str) -> str | None:
+    if field not in item or item[field] is None:
+        return None
+    value = item[field]
+    if not isinstance(value, str) or not SHA256_HEX_RE.fullmatch(value):
+        raise ValueError(f"插件条目 {field} 格式无效: {plugin_id}")
+    return value
+
+
+def _validate_min_core_version(item: dict, plugin_id: str) -> str | None:
+    if "min_core_version" not in item or item["min_core_version"] is None:
+        return None
+    value = item["min_core_version"]
+    if not isinstance(value, str) or not MIN_CORE_VERSION_RE.fullmatch(value.strip()):
+        raise ValueError(f"插件条目 min_core_version 格式无效: {plugin_id}")
+    return value.strip()
 
 
 def _version_key(value):
@@ -82,7 +142,13 @@ class PluginStore:
             subdir = PurePosixPath(str(item["subdir"]))
             if subdir.is_absolute() or ".." in subdir.parts:
                 raise ValueError(f"插件子目录无效: {plugin_id}")
-            plugins.append({**item, "id": plugin_id, "source_url": source_url, "source_name": payload.get("name") or source_url})
+            _validate_sha256_field(item, "sha256", plugin_id)
+            _validate_sha256_field(item, "content_sha256", plugin_id)
+            min_core_version = _validate_min_core_version(item, plugin_id)
+            entry = {**item, "id": plugin_id, "source_url": source_url, "source_name": payload.get("name") or source_url}
+            if min_core_version is not None:
+                entry["min_core_version"] = min_core_version
+            plugins.append(entry)
         return {"name": payload.get("name") or source_url, "plugins": plugins}
 
     def installed(self):
@@ -114,12 +180,15 @@ class PluginStore:
                         continue
                     seen.add(key)
                     current = installed.get(key)
+                    integrity_algorithms = [algo for algo in ("sha256", "content_sha256") if item.get(algo)]
                     plugins.append(
                         {
                             **item,
                             "installed": bool(current),
                             "installed_version": current.get("version") if current else None,
                             "update_available": bool(current and _version_key(item["version"]) > _version_key(current.get("version"))),
+                            "integrity_algorithms": integrity_algorithms,
+                            "integrity_verified": bool(integrity_algorithms),
                         }
                     )
             except (ValueError, httpx.HTTPError) as exc:
@@ -135,7 +204,20 @@ class PluginStore:
         entry = self._entry(source_url, plugin_id)
         if not entry:
             raise KeyError(plugin_id)
+        min_core_version = entry.get("min_core_version")
+        if min_core_version and _version_key(notifyhub.__version__) < _version_key(min_core_version):
+            raise ValueError(f"当前核心版本 {notifyhub.__version__} 低于插件 {plugin_id} 要求的最低版本 {min_core_version}")
+        expected_sha256 = entry.get("sha256")
+        expected_content_sha256 = entry.get("content_sha256")
+        if enabled(os.environ.get("PLUGIN_STORE_REQUIRE_SHA256", "0")) and not expected_sha256 and not expected_content_sha256:
+            raise ValueError("严格模式已启用，插件源条目缺少 sha256 或 content_sha256 校验摘要")
+        verified_algos: list[str] = []
         archive = self._fetch_bytes(entry["archive_url"], MAX_ARCHIVE_BYTES)
+        if expected_sha256:
+            actual_sha256 = hashlib.sha256(archive).hexdigest()
+            if not hmac.compare_digest(actual_sha256, expected_sha256):
+                raise ValueError("插件安装包 sha256 校验失败")
+            verified_algos.append("sha256")
         target = self.store.plugins_dir / plugin_id
         backup = None
         temp_root = self.store.data_dir / "tmp"
@@ -144,6 +226,11 @@ class PluginStore:
             staging = Path(temp_name) / plugin_id
             staging.mkdir()
             self._extract_plugin(archive, entry["subdir"], staging)
+            if expected_content_sha256:
+                actual_content_sha256 = compute_directory_sha256(staging)
+                if not hmac.compare_digest(actual_content_sha256, expected_content_sha256):
+                    raise ValueError("插件内容目录 content_sha256 校验失败")
+                verified_algos.append("content_sha256")
             manifest_path = staging / "manifest.json"
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -167,7 +254,14 @@ class PluginStore:
                 backup_dir.mkdir(parents=True, exist_ok=True)
                 backup = backup_dir / f"{plugin_id}-{time.strftime('%Y%m%d-%H%M%S')}"
                 old.replace(backup)
-        return {"id": plugin_id, "version": entry["version"], "backup": str(backup) if backup else None, "restart_required": True}
+        return {
+            "id": plugin_id,
+            "version": entry["version"],
+            "backup": str(backup) if backup else None,
+            "restart_required": True,
+            "integrity_verified": bool(verified_algos),
+            "verified_algo": verified_algos,
+        }
 
     def uninstall(self, plugin_id):
         if not PLUGIN_ID_RE.fullmatch(str(plugin_id or "")):
