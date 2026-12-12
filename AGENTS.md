@@ -78,7 +78,7 @@
   7. `uv.lock` 与 `requirements.lock`：通过 `uv lock` 与 `uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.lock` 与当前版本和运行时依赖完全对齐。
 - **半自动发版红线**：
   - 主控在本地合并分支、跑通 `uv run --frozen pytest -v`（含 `test_release_version.py`）并提交版本对齐变更后，停下来向机主汇报待发版清单、测试结果与建议推送命令；**未经机主明确确认，严禁执行 `git tag` 或 `git push`**。
-  - 推 `v*` 标签后，`.github/workflows/release.yml` 会先运行 `verify` 门禁（校验 Tag 与 `pyproject.toml` 一致、校验 `requirements.lock` 与 `uv.lock` 一致、全量 `uv run --frozen pytest -v`），全部通过后再构建并推送 `ghcr.io/<repo>` 多标签镜像。
+  - 推 `v*` 标签后，`.github/workflows/release.yml` 会先运行 `verify` 门禁（校验 Tag 与 `pyproject.toml` 一致、校验 `requirements.lock` 与 `uv.lock` 一致、全量 `uv run --frozen pytest -v`），全部通过后再构建并推送 Docker Hub 镜像 `<DOCKERHUB_USERNAME>/notify-router`（不再推送 GHCR）。需在 GitHub Repository Secrets 配置 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN`；正式版产出 `<version>`、`<major>.<minor>`、`latest` 三个标签，预发布版仅产出 `<version>`。也可在 `master` 上通过 `workflow_dispatch` 手动触发，按 `pyproject.toml` 当前版本补推上述标签。
 
 ## 6. 主控统筹（Coordinator）与 Worktree 协作闭环
 

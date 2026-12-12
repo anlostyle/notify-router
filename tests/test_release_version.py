@@ -279,3 +279,89 @@ def test_release_consistency_rejects_conflict_markers(tmp_path):
     (tmp_path / "src/notifyhub/broken.py").write_text(f"{marker}\nx = 1\n", encoding="utf-8")
     with pytest.raises(AssertionError, match="冲突标记"):
         validate_release_consistency(tmp_path)
+
+
+RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+
+
+def _release_workflow_text() -> str:
+    assert RELEASE_WORKFLOW.is_file(), f"缺少发版流水线：{RELEASE_WORKFLOW}"
+    return RELEASE_WORKFLOW.read_text(encoding="utf-8")
+
+
+def _image_job_text(text: str) -> str:
+    marker = "\n  image:\n"
+    assert marker in text, "release.yml 缺少 image job"
+    return text.split(marker, 1)[1]
+
+
+def test_release_workflow_is_valid_yaml_when_pyyaml_available():
+    yaml = pytest.importorskip("yaml")
+    data = yaml.safe_load(_release_workflow_text())
+    jobs = data["jobs"]
+    assert jobs["image"]["needs"] == "verify"
+    assert jobs["image"]["permissions"] == {"contents": "read"}
+
+
+def test_release_workflow_pushes_docker_hub_not_ghcr():
+    text = _release_workflow_text()
+    assert "ghcr.io" not in text
+    assert "packages: write" not in text
+    for needle in (
+        "DOCKERHUB_USERNAME",
+        "DOCKERHUB_TOKEN",
+        "docker/login-action",
+        "docker/setup-buildx-action",
+        "docker/build-push-action",
+        "docker/metadata-action",
+    ):
+        assert needle in text, f"release.yml 缺少 {needle}"
+
+
+def test_release_workflow_image_job_gates_and_metadata():
+    text = _release_workflow_text()
+    # 触发条件与 verify 门禁保持不变
+    assert "workflow_dispatch:" in text
+    assert 'tags: ["v*"]' in text
+    assert "uv run --frozen pytest -v" in text
+
+    image = _image_job_text(text)
+    assert "needs: verify" in image
+    assert "if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'" in image
+    assert "    permissions:\n      contents: read\n    steps:" in image
+
+    # 版本从 pyproject.toml 解析并校验 SemVer / Tag 一致
+    assert 'tomllib.loads(Path("pyproject.toml")' in image
+    assert '["project"]["version"]' in image
+    assert r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?" in image
+    assert 'f"v{version}"' in image
+    assert "GITHUB_OUTPUT" in image
+    for key in ("version=", "major_minor=", "is_stable=", "image_name="):
+        assert key in image
+    assert '/notify-router"' in image and ".lower()" in image
+
+    # 登录 Docker Hub（无 registry 字段），secrets 只经 env/with 传入
+    assert "registry:" not in image
+    assert "password: ${{ secrets.DOCKERHUB_TOKEN }}" in image
+    assert "username: ${{ secrets.DOCKERHUB_USERNAME }}" in image
+
+    # 标签：正式版 version + major.minor + latest；预发布仅 version
+    assert "images: ${{ steps.release.outputs.image_name }}" in image
+    assert "type=raw,value=${{ steps.release.outputs.version }}\n" in image
+    assert (
+        "type=raw,value=${{ steps.release.outputs.major_minor }},"
+        "enable=${{ steps.release.outputs.is_stable == 'true' }}"
+    ) in image
+    assert "type=raw,value=latest,enable=${{ steps.release.outputs.is_stable == 'true' }}" in image
+
+    for needle in ("context: .", "push: true", "platforms: linux/amd64"):
+        assert needle in image
+
+
+def test_release_workflow_never_echoes_secrets():
+    image = _image_job_text(_release_workflow_text())
+    for line in image.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("echo", "print(")):
+            assert "TOKEN" not in stripped, f"疑似打印 secret：{stripped}"
+            assert "secrets." not in stripped, f"疑似打印 secret：{stripped}"
