@@ -4,6 +4,7 @@ import os
 import time
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.schedulers.base import STATE_PAUSED, STATE_RUNNING, STATE_STOPPED
 from apscheduler.triggers.cron import CronTrigger
 from .server import server
 
@@ -46,12 +47,26 @@ def register_cron_job(cron_expr, desc, func, random_delay_seconds=0):
 
 
 def start_scheduler():
-    if not _scheduler.running:
+    if _scheduler.state == STATE_STOPPED:
+        _scheduler.start()
+    elif _scheduler.state == STATE_PAUSED:
+        _scheduler.resume()
+
+
+def pause_scheduler():
+    if _scheduler.state == STATE_RUNNING:
+        _scheduler.pause()
+
+
+def resume_scheduler():
+    if _scheduler.state == STATE_PAUSED:
+        _scheduler.resume()
+    elif _scheduler.state == STATE_STOPPED:
         _scheduler.start()
 
 
 def stop_scheduler():
-    if _scheduler.running:
+    if _scheduler.state != STATE_STOPPED:
         _scheduler.shutdown(wait=False)
 
 
