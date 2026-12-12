@@ -36,7 +36,14 @@ class PluginLoader:
         return self.manifests
 
     def load_one(self, directory, target=None):
-        target = Path(target or self.store.data_dir / "python")
+        if target is not None:
+            target = Path(target)
+        elif hasattr(self.store, "data_dir"):
+            target = Path(self.store.data_dir) / "python"
+        elif hasattr(self.store, "plugin_data_dir"):
+            target = Path(self.store.plugin_data_dir) / "python"
+        else:
+            raise ValueError("plugin target directory is required")
         target.mkdir(parents=True, exist_ok=True)
         if str(target) not in sys.path:
             sys.path.insert(0, str(target))

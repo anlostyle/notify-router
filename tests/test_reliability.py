@@ -125,22 +125,101 @@ def test_plugin_worker_environment_excludes_console_secrets(tmp_path, monkeypatc
     directory = store.plugins_dir / "demo"
     directory.mkdir(parents=True)
     (directory / "manifest.json").write_text(json.dumps({"id": "demo"}), encoding="utf-8")
-    for key in ("NH_PASSWORD", "SESSION_SECRET", "NOTIFY_API_TOKEN"):
+    for key in ("NH_PASSWORD", "NH_USER", "SESSION_SECRET", "NOTIFY_API_TOKEN"):
         monkeypatch.setenv(key, "secret-value")
     captured = {}
+    captured_cmd = []
 
     class Stop(Exception):
         pass
 
-    def popen(*args, **kwargs):
+    def popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
         captured.update(kwargs["env"])
         raise Stop
 
     monkeypatch.setattr("notifyhub.plugin_supervisor.subprocess.Popen", popen)
-    with pytest.raises(Stop):
-        PluginSupervisor(store)._spawn("demo")
-    assert not {"NH_PASSWORD", "SESSION_SECRET", "NOTIFY_API_TOKEN"} & set(captured)
-    assert captured.get("PATH") == os.environ.get("PATH")
+    supervisor = PluginSupervisor(store)
+    try:
+        with pytest.raises(Stop):
+            supervisor._spawn("demo")
+        assert not {"NH_PASSWORD", "NH_USER", "SESSION_SECRET", "NOTIFY_API_TOKEN"} & set(captured)
+        assert captured.get("PATH") == os.environ.get("PATH")
+        assert captured.get("WORKDIR") == str(tmp_path / "plugin-sandbox" / "demo")
+        assert captured.get("PLUGIN_DATA_DIR") == str(tmp_path / "plugin-data" / "demo")
+        assert captured.get("NOTIFY_PLUGIN_IPC_SOCKET") == str(supervisor.ipc_host.socket_path)
+        assert captured.get("NOTIFY_PLUGIN_IPC_TOKEN")
+        assert "--data-dir" not in captured_cmd
+        # Popen 失败后令牌应立即吊销
+        assert supervisor.ipc_host.resolve_token(captured.get("NOTIFY_PLUGIN_IPC_TOKEN")) is None
+    finally:
+        supervisor.stop_all()
+    assert not supervisor.ipc_host.socket_path.exists()
+
+
+def test_supervisor_status_contract_and_health_probe_restart(tmp_path, monkeypatch):
+    import hashlib
+    import time
+
+    digest = hashlib.sha256(str(tmp_path).encode()).hexdigest()[:10]
+    monkeypatch.setenv("PLUGIN_SOCKET_DIR", f"/tmp/nh-rel-test-{digest}")
+    monkeypatch.setenv("PLUGIN_WATCHDOG_INTERVAL", "0.05")
+    monkeypatch.setenv("PLUGIN_RESTART_BACKOFF_BASE", "0.05")
+    monkeypatch.setenv("PLUGIN_HEALTH_FAIL_THRESHOLD", "2")
+    monkeypatch.setenv("PLUGIN_CIRCUIT_MAX_FAILURES", "3")
+
+    store = Store(tmp_path)
+    directory = store.plugins_dir / "demo"
+    directory.mkdir(parents=True)
+    (directory / "manifest.json").write_text(json.dumps({"id": "demo", "version": "1.0.0"}), encoding="utf-8")
+    (directory / "__init__.py").write_text(
+        "from fastapi import APIRouter\ndemo_router = APIRouter(prefix='/demo')\n",
+        encoding="utf-8",
+    )
+
+    supervisor = PluginSupervisor(store)
+    try:
+        assert supervisor.status("demo") == {
+            "running": False,
+            "version": None,
+            "health_status": "stopped",
+            "restart_count": 0,
+            "last_error": None,
+        }
+        supervisor.reload("demo")
+        first_pid = supervisor.processes["demo"].process.pid
+        assert supervisor.status("demo") == {
+            "running": True,
+            "version": "1.0.0",
+            "health_status": "healthy",
+            "restart_count": 0,
+            "last_error": None,
+        }
+
+        # 模拟仅对第一个进程连续健康检查失败 2 次，验证 Watchdog 触发自动重启
+        original_health_check = supervisor._health_check
+
+        def flaky_health_check(item):
+            if item.process.pid == first_pid:
+                raise RuntimeError("health probe timeout")
+            return original_health_check(item)
+
+        monkeypatch.setattr(supervisor, "_health_check", flaky_health_check)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            item = supervisor.processes.get("demo")
+            st = supervisor.status("demo")
+            if item and item.process.pid != first_pid and st["health_status"] == "healthy":
+                break
+            time.sleep(0.05)
+
+        restarted = supervisor.status("demo")
+        assert restarted["running"] is True
+        assert restarted["health_status"] == "healthy"
+        assert restarted["restart_count"] == 1
+        assert supervisor.processes["demo"].process.pid != first_pid
+    finally:
+        supervisor.stop_all()
 
 
 def test_index_versions_static_assets(tmp_path, monkeypatch):
