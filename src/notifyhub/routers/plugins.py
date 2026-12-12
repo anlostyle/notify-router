@@ -41,15 +41,35 @@ def build_plugins_admin_router(ctx) -> APIRouter:
         store = ctx.store
         builtin = ctx.builtin_plugin_manifests
         supervisor = ctx.plugin_supervisor
-        return [
-            {
-                **manifest,
-                "has_frontend": (store.plugins_dir / str(manifest.get("id") or "") / "frontend").is_dir(),
-                "runtime": "builtin" if manifest in builtin else "worker",
-                "running": True if manifest in builtin else supervisor.status(str(manifest.get("id") or ""))["running"],
-            }
-            for manifest in ctx.all_plugin_manifests()
-        ]
+        items = []
+        for manifest in ctx.all_plugin_manifests():
+            plugin_id = str(manifest.get("id") or "")
+            if manifest in builtin:
+                runtime = "builtin"
+                running = True
+                health_status = "healthy"
+                restart_count = 0
+                last_error = None
+            else:
+                runtime = "worker"
+                # 仅调用一次 status()，避免同一插件重复加锁查询状态
+                status = supervisor.status(plugin_id) or {}
+                running = bool(status.get("running", False))
+                health_status = status.get("health_status") or ("healthy" if running else "stopped")
+                restart_count = int(status.get("restart_count") or 0)
+                last_error = status.get("last_error")
+            items.append(
+                {
+                    **manifest,
+                    "has_frontend": (store.plugins_dir / plugin_id / "frontend").is_dir(),
+                    "runtime": runtime,
+                    "running": running,
+                    "health_status": health_status,
+                    "restart_count": restart_count,
+                    "last_error": last_error,
+                }
+            )
+        return items
 
     @router.get("/plugins/{plugin_id}/logs")
     def plugin_logs(plugin_id: str, limit: int = 200):

@@ -62,3 +62,26 @@ Configure Emby to POST its webhook JSON to:
 ```
 
 The route must bind the corresponding `emby_*` templates. `emby_url` is used to generate the media image and Emby item link; an explicit `push_link_url` in the JSON body still takes precedence.
+
+## 0.7.x architecture upgrade contracts
+
+### SQLite versioned migrations & `plugins.config` JSON storage
+
+- Schema evolution is tracked via both the `schema_migrations` table and `PRAGMA user_version` (`v1` is the `0.6.x` baseline; `v2` upgrades `plugins.config` from `VARCHAR(255)` / Python `repr()` literals to `TEXT NOT NULL` standard JSON).
+- Mutating migrations acquire a cross-process file lock (`db/.main.db.migrate.lock`) and create an atomic SQLite Online Backup snapshot (`db/main.db.backup-v<from>-to-v<to>-<stamp>`, mode `0600`, retaining the latest 5 copies) beforehand, automatically restoring from that backup if any migration step fails.
+- Legacy `ast.literal_eval` read fallback remains preserved; unparseable or non-dict legacy `plugins.config` values are preserved losslessly as `{"_legacy_raw": "..."}` with warning logs.
+- Existing `/data/conf/config.json`, `/data/conf/notify_template.json`, `/data/conf/appearance.json`, and `/data/plugins/<plugin_id>` remain compatible.
+
+### Gradual Host UDS IPC & worker sandbox isolation
+
+- Third-party plugin workers communicate with the host over a dedicated thread-backed Unix Domain Socket (`host-ipc.sock`, mode `0600`) authenticated with a per-worker `X-Plugin-Token` bound to the plugin identity.
+- Workers no longer open direct SQLite `Store` connections or receive channel secrets (`channels` queries are sanitized to `name`, `type`, and `enabled`; `PRIVATE_ENV` variables and console session cookies remain stripped).
+- Existing Plugin Python surface (`Server/server`, `get_plugin_data/get_plugin_config`, `after_setup`, `register_cron_job`, `WXBizMsgCrypt`, and `sdk`) remains unchanged.
+- Worker `WORKDIR` points to `/data/plugin-sandbox/<plugin_id>` (mode `0700`) with a one-time idempotent migration of legacy `/data/conf/<plugin_id>`, while `PLUGIN_DATA_DIR` remains `/data/plugin-data/<plugin_id>`.
+- Hot reload uses graceful scheduler pause/resume (`/__deactivate` / `/__reactivate`) instead of `SIGSTOP`/`SIGCONT`, backed by a watchdog with exponential backoff and a circuit breaker (`health_status`, `restart_count`, `last_error`, exposed via `GET /api/admin/plugins`).
+
+### Plugin store `schema_version: 1` integrity extensions
+
+- Store entries in `schema_version: 1` support optional `sha256` (archive bytes) and `content_sha256` (deterministic sorted POSIX directory tree hash) fields in 64-character lowercase hex, as well as optional `min_core_version`.
+- Declared digests are verified before replacing any installed plugin; archive extraction rejects precompiled Python bytecode (`.pyc`/`.pyo`/`__pycache__`), `.git`, and `plugin_state.json`, and skips `.DS_Store`.
+- Legacy third-party sources without hash fields remain installable by default (`integrity_verified: false`), or can be blocked by setting `PLUGIN_STORE_REQUIRE_SHA256=1`.

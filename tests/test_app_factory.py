@@ -298,3 +298,84 @@ def test_create_app_registers_all_expected_routes(tmp_path):
     # 验证内置插件路由在通配代理路由之前注册
     assert route_paths.index("/api/plugins/qywx_receive/verify") < route_paths.index("/api/plugins/{plugin_id}/{path:path}")
     assert route_paths.index("/api/plugins/chatbot/chat") < route_paths.index("/api/plugins/{plugin_id}/{path:path}")
+
+
+def test_admin_plugins_exposes_health_status_fields(tmp_path, monkeypatch):
+    monkeypatch.setenv("NH_USER", "admin")
+    monkeypatch.setenv("NH_PASSWORD", "test-password")
+
+    app = create_app(tmp_path)
+    ctx = app.state.ctx
+
+    status_calls: list[str] = []
+    status_by_id = {
+        "ext_ok": {
+            "running": True,
+            "version": "1.0.0",
+            "health_status": "healthy",
+            "restart_count": 0,
+            "last_error": None,
+        },
+        "ext_crashed": {
+            "running": False,
+            "version": "1.2.0",
+            "health_status": "crashed",
+            "restart_count": 3,
+            "last_error": "worker exited with code 1",
+        },
+        "ext_minimal": {
+            "running": False,
+        },
+    }
+
+    def fake_status(plugin_id: str):
+        status_calls.append(plugin_id)
+        return status_by_id[plugin_id]
+
+    monkeypatch.setattr(
+        ctx.plugin_supervisor,
+        "manifests",
+        [
+            {"id": "ext_ok", "name": "Ext OK"},
+            {"id": "ext_crashed", "name": "Ext Crashed"},
+            {"id": "ext_minimal", "name": "Ext Minimal"},
+        ],
+    )
+    monkeypatch.setattr(ctx.plugin_supervisor, "status", fake_status)
+
+    client = TestClient(app)
+    try:
+        assert client.post("/api/admin/login", json={"username": "admin", "password": "test-password"}).status_code == 200
+        resp = client.get("/api/admin/plugins")
+        assert resp.status_code == 200
+        items = {item["id"]: item for item in resp.json()}
+
+        # 内置插件默认健康且不查询 supervisor.status
+        assert items["qywx_receive"]["runtime"] == "builtin"
+        assert items["qywx_receive"]["running"] is True
+        assert items["qywx_receive"]["health_status"] == "healthy"
+        assert items["qywx_receive"]["restart_count"] == 0
+        assert items["qywx_receive"]["last_error"] is None
+
+        # 第三方 Worker 插件仅查询一次 supervisor.status 并透出运行与熔断状态
+        assert status_calls == ["ext_ok", "ext_crashed", "ext_minimal"]
+
+        assert items["ext_ok"]["runtime"] == "worker"
+        assert items["ext_ok"]["running"] is True
+        assert items["ext_ok"]["health_status"] == "healthy"
+        assert items["ext_ok"]["restart_count"] == 0
+        assert items["ext_ok"]["last_error"] is None
+
+        assert items["ext_crashed"]["runtime"] == "worker"
+        assert items["ext_crashed"]["running"] is False
+        assert items["ext_crashed"]["health_status"] == "crashed"
+        assert items["ext_crashed"]["restart_count"] == 3
+        assert items["ext_crashed"]["last_error"] == "worker exited with code 1"
+
+        assert items["ext_minimal"]["runtime"] == "worker"
+        assert items["ext_minimal"]["running"] is False
+        assert items["ext_minimal"]["health_status"] == "stopped"
+        assert items["ext_minimal"]["restart_count"] == 0
+        assert items["ext_minimal"]["last_error"] is None
+    finally:
+        client.close()

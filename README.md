@@ -107,7 +107,11 @@ docker compose up -d
 ```
 
 Rollback uses the same commands with the previous version number. Back up the
-`data` directory before migrations or major upgrades.
+`data` directory before migrations or major upgrades. Before applying any
+SQLite schema migration during an upgrade, the service acquires a migration lock
+and uses SQLite's Online Backup API to write a mode-`0600` snapshot under
+`data/db/main.db.backup-v*`, restoring it automatically if migration fails so
+pending deliveries are never lost.
 
 ## Health check
 
@@ -150,6 +154,17 @@ WeChat callback that verifies its own signature, is public. Plugin pages opened
 from the console keep working because they carry the console session. Plugin
 workers do not receive `NH_PASSWORD`, `SESSION_SECRET`, `NOTIFY_API_TOKEN` or
 the console session cookie.
+
+In 0.7 and later, plugin workers communicate with the host over a restricted
+Unix Domain Socket (UDS) IPC channel instead of opening the main SQLite
+database directly or receiving channel secrets. Each worker's `WORKDIR` is
+isolated under `/data/plugin-sandbox/<plugin-id>` (with automatic one-time
+migration from legacy `conf/<plugin-id>`), and the supervisor runs health checks
+with automatic restart backoff, crash circuit breaking, and health status
+reporting in `/api/admin/plugins`. Plugin store catalogs using
+`schema_version: 1` also support optional `sha256`, `content_sha256`, and
+`min_core_version` fields; set `PLUGIN_STORE_REQUIRE_SHA256=1` to reject
+sources without integrity digests.
 
 Manual installation remains available:
 
