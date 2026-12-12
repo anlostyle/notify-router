@@ -229,9 +229,18 @@ def test_index_versions_static_assets(tmp_path, monkeypatch):
     from notifyhub import __version__
     from notifyhub.main import app
 
-    html = TestClient(app).get("/").text
-    assert f'/static/app.css?v={__version__}"' in html
-    assert f'/static/app.js?v={__version__}"' in html
+    client = TestClient(app)
+    try:
+        html = client.get("/").text
+        assert f'/static/app.css?v={__version__}"' in html
+        assert f'/static/app.js?v={__version__}"' in html
+        for asset in ("/static/app.js", "/static/js/core/dom.js"):
+            response = client.get(asset)
+            assert response.status_code == 200
+            assert "no-cache" in response.headers.get("cache-control", "")
+            assert response.headers.get("etag")
+    finally:
+        client.close()
 
 
 def plugin_proxy_client(tmp_path, monkeypatch, manifest):

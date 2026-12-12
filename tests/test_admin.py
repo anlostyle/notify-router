@@ -6,9 +6,30 @@ from fastapi.testclient import TestClient
 from notifyhub.store import Store, redact_secret_text
 
 
+def _read_static_js() -> str:
+    static_dir = files("notifyhub").joinpath("static")
+    parts = [static_dir.joinpath("app.js").read_text(encoding="utf-8")]
+    js_files: list[str] = []
+
+    def _walk(node, prefix: str = "") -> None:
+        for child in sorted(node.iterdir(), key=lambda item: item.name):
+            rel = f"{prefix}/{child.name}" if prefix else child.name
+            if child.is_dir():
+                _walk(child, rel)
+            elif child.name.endswith(".js"):
+                js_files.append(rel)
+
+    js_dir = static_dir.joinpath("js")
+    if js_dir.is_dir():
+        _walk(js_dir)
+    for rel in js_files:
+        parts.append(js_dir.joinpath(rel).read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
+
 def test_login_page_does_not_prefill_admin_username():
     html = files("notifyhub").joinpath("static/index.html").read_text(encoding="utf-8")
-    script = files("notifyhub").joinpath("static/app.js").read_text(encoding="utf-8")
+    script = _read_static_js()
     styles = files("notifyhub").joinpath("static/app.css").read_text(encoding="utf-8")
 
     assert '<input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>' in html
@@ -36,7 +57,7 @@ def test_login_page_does_not_prefill_admin_username():
 
 
 def test_template_cards_and_editor_render_event_examples():
-    script = files("notifyhub").joinpath("static/app.js").read_text(encoding="utf-8")
+    script = _read_static_js()
     assert "renderTemplateExample(template.title, template.type)" in script
     assert "names.split(',')" in script
     assert "file_info: '文件：电影 | 2 GB | MKV'" in script

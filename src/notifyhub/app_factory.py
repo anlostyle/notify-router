@@ -149,6 +149,16 @@ def _build_lifespan(ctx: AppContext):
     return lifespan
 
 
+class NoCacheStaticFiles(StaticFiles):
+    """为静态资源附加 Cache-Control: no-cache，保留原生 ETag/304 协商缓存。"""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def create_app(
     data_dir: str | Path | None = None,
     *,
@@ -199,5 +209,5 @@ def create_app(
     app.include_router(build_task_router(store_proxy, ctx.auth.admin_auth))
     app.include_router(build_plugin_proxy_router(ctx))
 
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.mount("/static", NoCacheStaticFiles(directory=STATIC_DIR), name="static")
     return app
