@@ -310,6 +310,14 @@ class PluginStore:
                             raise ValueError("安装包包含不安全路径")
                         if (member.external_attr >> 16) & 0o170000 == 0o120000:
                             raise ValueError("安装包不能包含符号链接")
+                        if ".DS_Store" in relative.parts:
+                            continue
+                        if (
+                            any(part in {"__pycache__", ".git"} for part in relative.parts)
+                            or relative.name == "plugin_state.json"
+                            or relative.name.lower().endswith(IGNORED_FILE_SUFFIXES)
+                        ):
+                            raise ValueError("安装包包含不允许的字节码、仓库元数据或运行态文件")
                         files += 1
                         unpacked += member.file_size
                         if files > MAX_PLUGIN_FILES or unpacked > MAX_UNPACKED_BYTES:

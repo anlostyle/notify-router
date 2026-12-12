@@ -351,3 +351,69 @@ def test_install_blocks_when_core_version_below_min_core_version(tmp_path, monke
     monkeypatch.setattr(notifyhub, "__version__", "0.7.0")
     result = manager.install(SOURCE, "demo")
     assert result["id"] == "demo"
+
+
+@pytest.mark.parametrize(
+    "smuggled_path",
+    [
+        "repo/plugins/demo/__pycache__/evil.pyc",
+        "repo/plugins/demo/evil.pyo",
+        "repo/plugins/demo/plugin_state.json",
+        "repo/plugins/demo/.git/config",
+    ],
+)
+def test_install_rejects_ignored_bytecode_metadata_and_runtime_files_in_archive(tmp_path, monkeypatch, smuggled_path):
+    store = Store(tmp_path)
+    manager = PluginStore(store)
+    monkeypatch.setattr("notifyhub.plugin_store._validate_remote_url", lambda url: url)
+
+    clean_v1 = bundle("1.0.0")
+    clean_v1_sha = directory_digest_from_archive(clean_v1)
+    monkeypatch.setattr(
+        manager,
+        "_fetch_bytes",
+        lambda url, _limit: index("1.0.0", content_sha256=clean_v1_sha) if url == SOURCE else clean_v1,
+    )
+    manager.install(SOURCE, "demo")
+
+    # 构造仅额外夹带被摘要跳过文件的 1.1.0 压缩包，并故意使用正常文件的 content_sha256
+    clean_v2 = bundle("1.1.0")
+    clean_v2_sha = directory_digest_from_archive(clean_v2)
+    smuggled_v2 = bundle("1.1.0", extra=[(smuggled_path, "malicious-payload")])
+    monkeypatch.setattr(
+        manager,
+        "_fetch_bytes",
+        lambda url, _limit: index("1.1.0", content_sha256=clean_v2_sha) if url == SOURCE else smuggled_v2,
+    )
+
+    with pytest.raises(ValueError, match="不允许的字节码、仓库元数据或运行态文件"):
+        manager.install(SOURCE, "demo")
+    assert json.loads((store.plugins_dir / "demo" / "manifest.json").read_text())["version"] == "1.0.0"
+    assert not (store.plugins_dir / "demo" / Path(smuggled_path).relative_to("repo/plugins/demo")).exists()
+
+
+def test_install_skips_ds_store_without_writing_to_target(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    manager = PluginStore(store)
+    monkeypatch.setattr("notifyhub.plugin_store._validate_remote_url", lambda url: url)
+
+    clean = bundle("1.0.0")
+    clean_sha = directory_digest_from_archive(clean)
+    with_ds_store = bundle(
+        "1.0.0",
+        extra=[
+            ("repo/plugins/demo/.DS_Store", "finder-meta"),
+            ("repo/plugins/demo/nested/.DS_Store", "nested-meta"),
+        ],
+    )
+    monkeypatch.setattr(
+        manager,
+        "_fetch_bytes",
+        lambda url, _limit: index("1.0.0", content_sha256=clean_sha) if url == SOURCE else with_ds_store,
+    )
+
+    result = manager.install(SOURCE, "demo")
+    assert result["integrity_verified"] is True
+    assert result["verified_algo"] == ["content_sha256"]
+    assert not (store.plugins_dir / "demo" / ".DS_Store").exists()
+    assert not (store.plugins_dir / "demo" / "nested" / ".DS_Store").exists()
