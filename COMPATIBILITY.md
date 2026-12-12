@@ -85,3 +85,9 @@ The route must bind the corresponding `emby_*` templates. `emby_url` is used to 
 - Store entries in `schema_version: 1` support optional `sha256` (archive bytes) and `content_sha256` (deterministic sorted POSIX directory tree hash) fields in 64-character lowercase hex, as well as optional `min_core_version`.
 - Declared digests are verified before replacing any installed plugin; archive extraction rejects precompiled Python bytecode (`.pyc`/`.pyo`/`__pycache__`), `.git`, and `plugin_state.json`, and skips `.DS_Store`.
 - Legacy third-party sources without hash fields remain installable by default (`integrity_verified: false`), or can be blocked by setting `PLUGIN_STORE_REQUIRE_SHA256=1`.
+
+### Zero-build native ES Modules frontend & plugin health UI
+
+- The management console under `src/notifyhub/static/` is organized as zero-build native ES Modules loaded via `<script type="module" src="/static/app.js"></script>`, split into `js/core/`, `js/components/`, and 10 `js/pages/*.js` domain modules (`dashboard`, `channels`, `routes`, `templates`, `monitors`, `tasks`, `plugins`, `deliveries`, `logs`, `settings`).
+- `GET /` serves `index.html` with `Cache-Control: no-store`, while `/static/*` is mounted through `NoCacheStaticFiles` returning `Cache-Control: no-cache` alongside native `ETag` / `304 Not Modified` conditional revalidation so ESM module dependencies stay consistent after upgrades.
+- `src/notifyhub/static/js/pages/plugins.js` consumes `health_status`, `restart_count`, and `last_error` from `GET /api/admin/plugins` (falling back to `running` when `health_status` is absent) to render four health/circuit-breaker states (`healthy`, `restarting`, `crashed`, `stopped`), restart count badges, clickable card error summaries, and an error banner in the plugin logs modal.

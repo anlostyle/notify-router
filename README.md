@@ -190,6 +190,17 @@ such as `monitor.provider`, `task.handler`, `notify.action`, and
 `integration.provider` so features can appear in the appropriate center instead
 of being grouped only by installation package.
 
+## Management console frontend
+
+The web management console under `src/notifyhub/static/` uses zero-build native ES Modules (`<script type="module" src="/static/app.js">`):
+
+- `app.js`: application entry point, global event delegation, authentication/theme wiring, and page registration.
+- `js/core/`: shared runtime modules (`api.js`, `appearance.js`, `constants.js`, `dom.js`, `navigation.js`, `state.js`).
+- `js/components/`: reusable UI primitives (`cards.js`, `delivery_detail.js`, `forms.js`, `modal.js`, `toast.js`).
+- `js/pages/`: 10 domain page modules (`dashboard.js`, `channels.js`, `routes.js`, `templates.js`, `monitors.js`, `tasks.js`, `plugins.js`, `deliveries.js`, `logs.js`, `settings.js`).
+
+Static assets under `/static/` are served with `Cache-Control: no-cache` while preserving `ETag` / `304 Not Modified` conditional negotiation (and `Cache-Control: no-store` on `/`), so updated ESM modules take effect immediately after upgrades without stale browser caches. On the `#plugins` page, installed plugin cards and the plugin logs modal render the supervisor's four health states (`healthy` / 运行中, `restarting` / 重启中, `crashed` / 已熔断, `stopped` / 已停止), `restart_count` tags, and `last_error` diagnostic summaries.
+
 ## Development
 
 ```bash

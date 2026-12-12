@@ -50,6 +50,29 @@ def _build_dependency_graph(static_root: Path) -> dict[Path, list[Path]]:
     return graph
 
 
+EXPECTED_PAGE_MODULES = {
+    "channels.js",
+    "dashboard.js",
+    "deliveries.js",
+    "logs.js",
+    "monitors.js",
+    "plugins.js",
+    "routes.js",
+    "settings.js",
+    "tasks.js",
+    "templates.js",
+}
+
+
+def test_legacy_pages_module_removed():
+    static_root = _static_root()
+    assert not (static_root / "js" / "legacy_pages.js").exists()
+    pages_dir = static_root / "js" / "pages"
+    assert pages_dir.is_dir()
+    actual_pages = {path.name for path in pages_dir.glob("*.js")}
+    assert EXPECTED_PAGE_MODULES.issubset(actual_pages)
+
+
 def test_index_loads_app_as_es_module():
     html = (_static_root() / "index.html").read_text(encoding="utf-8")
     assert '<script type="module" src="/static/app.js"></script>' in html
@@ -99,22 +122,28 @@ def test_esm_dependency_graph_is_acyclic_and_fully_reachable():
 def test_static_esm_http_headers_and_mime_types(tmp_path, monkeypatch):
     monkeypatch.setenv("WORKDIR", str(tmp_path))
     main = importlib.import_module("notifyhub.main")
+    static_root = _static_root()
+    assets = [f"/static/{path.relative_to(static_root).as_posix()}" for path in _all_js_files(static_root)]
+    for page_name in sorted(EXPECTED_PAGE_MODULES):
+        assert f"/static/js/pages/{page_name}" in assets
+
     client = TestClient(main.app)
     try:
-        for asset in (
-            "/static/app.js",
-            "/static/js/core/dom.js",
-            "/static/js/core/navigation.js",
-            "/static/js/legacy_pages.js",
-            "/static/js/pages/dashboard.js",
-            "/static/js/pages/plugins.js",
-            "/static/js/pages/settings.js",
-        ):
+        removed_response = client.get("/static/js/legacy_pages.js")
+        assert removed_response.status_code == 404
+
+        for asset in assets:
             response = client.get(asset)
             assert response.status_code == 200, asset
             assert "javascript" in response.headers.get("content-type", "").lower(), asset
             assert "no-cache" in response.headers.get("cache-control", ""), asset
-            assert response.headers.get("etag"), asset
+            etag = response.headers.get("etag")
+            assert etag, asset
+
+        app_etag = client.get("/static/app.js").headers["etag"]
+        not_modified = client.get("/static/app.js", headers={"If-None-Match": app_etag})
+        assert not_modified.status_code == 304
+        assert "no-cache" in not_modified.headers.get("cache-control", "")
     finally:
         client.close()
 
