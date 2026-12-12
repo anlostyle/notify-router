@@ -1,4 +1,4 @@
-"""插件数据库表 `plugins` 分域仓储（保留既有写入格式与双格式兼容读取）。"""
+"""插件数据库表 `plugins` 分域仓储（统一标准 JSON 写入并保留旧格式只读兼容兜底）。"""
 
 import ast
 import json
@@ -7,7 +7,7 @@ from .common import localnow
 
 
 class PluginRepo:
-    """负责插件配置表读写与导入校验，暂保留现有 `repr` 写入契约。"""
+    """负责插件配置表标准 JSON 读写、导出导入校验与历史格式兼容解析。"""
 
     def __init__(self, connect):
         self._connect = connect
@@ -38,7 +38,7 @@ class PluginRepo:
 
     def save_plugin_config(self, plugin_id, plugin_name, config, status=1):
         now = localnow()
-        payload = repr(config or {})
+        payload = json.dumps(config or {}, ensure_ascii=False)
         with self._connect() as db:
             db.execute(
                 """INSERT INTO plugins
@@ -109,7 +109,7 @@ class PluginRepo:
                     (
                         item["plugin_id"],
                         item["plugin_name"],
-                        repr(item["config"]),
+                        json.dumps(item["config"] or {}, ensure_ascii=False),
                         int(bool(item.get("status", 1))),
                         now,
                         now,
