@@ -52,7 +52,7 @@ jobs:
 
   image:
     needs: verify
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -93,6 +93,14 @@ jobs:
               actual_tag = os.environ.get("GITHUB_REF_NAME", "")
               if actual_tag != expected_tag:
                   raise SystemExit(f"Tag mismatch: {actual_tag} != {expected_tag}")
+          else:
+              allowed_refs = {"refs/heads/master", "refs/heads/main"}
+              actual_ref = os.environ.get("GITHUB_REF", "")
+              if actual_ref not in allowed_refs:
+                  raise SystemExit(
+                      f"拒绝发布：非 tag 触发仅允许在 master/main 分支手动发布，当前 ref 为 {actual_ref!r}"
+                      "（Manual release is only allowed from refs/heads/master or refs/heads/main）。"
+                  )
 
           major, minor = version.split("-", 1)[0].split(".")[:2]
           major_minor = f"{major}.{minor}"

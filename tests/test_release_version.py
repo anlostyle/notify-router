@@ -327,7 +327,14 @@ def test_release_workflow_image_job_gates_and_metadata():
 
     image = _image_job_text(text)
     assert "needs: verify" in image
-    assert "if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'" in image
+    assert (
+        "if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && "
+        "(github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'))"
+    ) in image
+    # 解析步骤内对非 tag 触发再做一层分支守门
+    assert 'allowed_refs = {"refs/heads/master", "refs/heads/main"}' in image
+    assert 'os.environ.get("GITHUB_REF", "")' in image
+    assert "if actual_ref not in allowed_refs:" in image
     assert "    permissions:\n      contents: read\n    steps:" in image
 
     # 版本从 pyproject.toml 解析并校验 SemVer / Tag 一致
