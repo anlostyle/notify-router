@@ -31,13 +31,13 @@
 - 在 `src/notifyhub/main.py`、`src/notifyhub/store.py`、`src/notifyhub/static/app.js` 等高耦合大文件完成模块解耦拆分前，**禁止多个并行 Worktree 子会话同时修改同一集中式大文件**。
 - 重构大模块时，应由主控先串行派单落地“目录/接口拆分基线”并合并，再按彼此独立的新模块/路由文件开启多 Worktree 并行开发。
 
-## 3. 安全、沙箱与现网生产红线
+## 3. 安全、沙箱与生产托管边界
 
-- **现网生产绝对隔离**：
-  - **严禁连接、压测、重启或修改**线上新加坡服务器（`deploy/compose.sg.yaml` 对应的 `/appdata/notify-router/data`、`/opt/notify-router/.env`）及生产域名 `notify.andp.cc`。
-  - 本地调试、端到端验证与 UI 验收一律使用临时数据目录（如 `tmp_path` 或 `/tmp` 下一次性目录，严禁污染仓库内未入库的持久化目录）。
+- **生产环境托管与研发隔离分层**：
+  - **主控全权托管生产**：机主已明确授权 `Notify Router 主控` 在直接主对话指令下全权托管线上新加坡生产环境（`deploy/compose.sg.yaml` 对应的 `/appdata/notify-router/data`、`/opt/notify-router/.env` 与线上容器），执行状态检查、冷备、镜像升级、重启、健康验收与回滚；**变更前必须完整冷备 `/appdata/notify-router/data`，变更后必须校验 `/healthz` 与容器日志**。
+  - **研发与 Worktree 隔离不变**：研发型 Worktree 子会话、本地调试、端到端验证与 UI 验收仍严格禁止连接、压测、重启或修改生产节点，一律使用临时数据目录（如 `tmp_path` 或 `/tmp` 下一次性目录，严禁污染仓库内未入库的持久化目录）。
 - **零凭据与脱敏守门**：
-  - 严禁读取、打印、写入日志或提交任何真实 `corpsecret`、Telegram Bot Token、Webhook URL、`NH_PASSWORD`、`SESSION_SECRET`、`NOTIFY_API_TOKEN`、GitHub Token、JWT 或 `notify.andp.cc`（由 `tests/test_release_plugins.py` 自动扫描守门）。
+  - 严禁打印、回显、写入日志或提交任何真实 `corpsecret`、Telegram Bot Token、Webhook URL、`NH_PASSWORD`、`SESSION_SECRET`、`NOTIFY_API_TOKEN`、GitHub Token、JWT 或 `notify.andp.cc`（由 `tests/test_release_plugins.py` 自动扫描守门）；维护线上 `/opt/notify-router/.env` 时仅读写非敏感配置项（如 `NOTIFY_VERSION`、`NOTIFY_IMAGE`），严禁整份打印 `.env`。
   - `plugins/*/manifest.json` 的敏感配置字段（`token`、`secret`、`password`、`api_key`、`apikey`、`chatid` 等）`defaultValue` 必须为空字符串，禁止提交任何 `plugin_state.json`。
 - **插件进程隔离底线（重构不可退化）**：
   - 第三方插件必须在独立受监管的 Worker 子进程中运行，**禁止向插件 Worker 继承 `NH_PASSWORD`、`SESSION_SECRET`、`NOTIFY_API_TOKEN`**，插件 HTTP 代理**禁止转发管理后台会话 Cookie**。
