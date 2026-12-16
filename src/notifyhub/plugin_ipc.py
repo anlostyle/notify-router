@@ -29,8 +29,11 @@ IPC_MAX_WORKERS_ENV = "NOTIFY_PLUGIN_IPC_MAX_WORKERS"
 # 单连接 socket 超时：Keep-Alive 空闲连接超时后自动释放工作线程
 DEFAULT_IPC_REQUEST_TIMEOUT = 15.0
 # 仅对明确幂等的方法在“空闲长连接被服务端先行断开”时重建连接重试一次；POST 严禁重试
-# Worker 侧连接池：单 Worker 只保留 1 条 UDS 长连接即可消除短连接线程暴涨
-IPC_CLIENT_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=1, keepalive_expiry=10.0)
+# Worker 侧连接池：每个插件客户端最多 2 条 UDS 长连接，消除短连接线程暴涨。
+# 注意 max_keepalive_connections 必须等于 max_connections：httpcore 1.0.x 判定“多余空闲连接”时
+# 误按全部连接数计数，若 keepalive < max_connections，会把已分配给其他线程、尚未开始发送的连接
+# 在对方阻塞 recv 期间关闭（fd 置 -1 但内核引用仍在），导致该请求挂起至 ReadTimeout。
+IPC_CLIENT_LIMITS = httpx.Limits(max_connections=2, max_keepalive_connections=2, keepalive_expiry=10.0)
 IDEMPOTENT_RETRY_METHODS = frozenset({"GET", "PUT"})
 _RETRYABLE_TRANSPORT_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 ROUTE_PUBLIC_FIELDS = (

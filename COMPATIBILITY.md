@@ -86,7 +86,7 @@ The route must bind the corresponding `emby_*` templates. `emby_url` is used to 
 ### Host IPC connection model
 
 - The host IPC server uses a bounded thread pool (default 24 workers, override via `NOTIFY_PLUGIN_IPC_MAX_WORKERS`) and HTTP/1.1 keep-alive with a 15 s socket idle timeout; connections beyond capacity are closed instead of spawning unbounded threads. Once in-flight connections reach half of the worker count, responses carry `Connection: close` so idle keep-alive connections cannot starve new ones.
-- Worker-side `IPCStoreClient` reuses one keep-alive `httpx.Client` (`max_connections=4`, `max_keepalive_connections=1`, `keepalive_expiry=10s`; closed in worker lifespan shutdown). Only idempotent `GET`/`PUT` calls are retried once on a fresh connection after a dropped keep-alive connection; `POST` (notifications, events, task runs) is never retried automatically.
+- Worker-side `IPCStoreClient` reuses one keep-alive `httpx.Client` (`max_connections=2`, `max_keepalive_connections=2`, `keepalive_expiry=10s`; closed in worker lifespan shutdown; keep-alive equals the connection cap on purpose, because httpcore 1.0.x could otherwise close a surplus "idle" connection that was already assigned to another thread and leave that request hanging until `ReadTimeout`). Only idempotent `GET`/`PUT` calls are retried once on a fresh connection after a dropped keep-alive connection; `POST` (notifications, events, task runs) is never retried automatically.
 
 ### Gradual Host UDS IPC & worker sandbox isolation
 

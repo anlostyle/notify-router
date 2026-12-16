@@ -414,8 +414,9 @@ def test_ipc_client_pool_limits():
     http_client = client._new_client()
     try:
         pool = http_client._transport._pool
-        assert pool._max_connections == 4
-        assert pool._max_keepalive_connections == 1
+        assert pool._max_connections == 2
+        # keepalive 必须等于 max_connections，规避 httpcore 误关已分配连接导致的 ReadTimeout
+        assert pool._max_keepalive_connections == pool._max_connections
         assert pool._keepalive_expiry == 10.0
     finally:
         http_client.close()
