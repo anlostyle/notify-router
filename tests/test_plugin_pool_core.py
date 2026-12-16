@@ -832,3 +832,145 @@ def _setup():
         plugin_common._after_setup_owners[:] = saved_owners
         sys.modules.pop("_notifyhub_plugin_legacy_manifest", None)
         Server.configure(previous_store)
+
+
+# 在通用插件源码基础上追加：导入期注册定时任务、非标准前缀路由与 WebSocket 端点
+EXTRA_SOURCE = '''
+from fastapi import WebSocket
+
+
+def _import_tick():
+    server._store.cache_set("import_tick", PID)
+
+
+register_cron_job("*/7 * * * *", PID + " 导入期任务", _import_tick)
+
+odd___ROUTER__ = APIRouter(prefix="/odd-" + PID)
+
+
+@odd___ROUTER__.get("/ping")
+def odd_ping():
+    return {"pid": PID, "ctx": current_plugin_id.get()}
+
+
+@odd___ROUTER__.websocket("/ws")
+async def odd_ws(websocket: WebSocket):
+    await websocket.accept()
+    await websocket.send_json({"pid": PID, "ctx": current_plugin_id.get()})
+    await websocket.close()
+
+
+@__ROUTER__.websocket("/ws")
+async def std_ws(websocket: WebSocket):
+    await websocket.accept()
+    await websocket.send_json({"pid": PID})
+    await websocket.close()
+'''
+
+
+def _write_extra_plugin(root: Path, plugin_id: str) -> Path:
+    body = (PLUGIN_SOURCE + EXTRA_SOURCE).replace("__PID__", plugin_id).replace("__MID__", plugin_id)
+    body = body.replace("__ROUTER__", f"{plugin_id}_router")
+    return _write_plugin(root, plugin_id, plugin_id, source=body)
+
+
+def _run_job_in_thread(job_id):
+    job = _job(job_id)
+    runner = threading.Thread(target=job.func, args=job.args, kwargs=job.kwargs)
+    runner.start()
+    runner.join(10)
+
+
+def test_import_time_jobs_paused_until_own_first_activation(pool_env):
+    tmp_path, store, host, state = pool_env
+    a_dir = _write_extra_plugin(tmp_path, "impa")
+    b_dir = _write_extra_plugin(tmp_path, "impb")
+    state["plugin_ids"] += ["impa", "impb"]
+    app = create_pool_worker(
+        "pool-imp",
+        [
+            _spec(tmp_path, "impa", a_dir, host.issue_token("impa")),
+            _spec(tmp_path, "impb", b_dir, host.issue_token("impb")),
+        ],
+        ipc_socket=str(host.socket_path),
+        sandbox_dir=str(tmp_path / "plugin-pool" / "pool-imp"),
+    )
+    # 加载完成、尚未激活任何插件：导入期任务全部处于暂停
+    assert _job("impa:_import_tick").next_run_time is None
+    assert _job("impb:_import_tick").next_run_time is None
+
+    with TestClient(app) as client:
+        # 先激活 A：A 的导入期与钩子任务运行，B 的导入期任务保持暂停
+        assert client.post("/__plugins/impa/activate").status_code == 200
+        assert _job("impa:_import_tick").next_run_time is not None
+        assert _job("impa:_tick").next_run_time is not None
+        assert _job("impb:_import_tick").next_run_time is None
+        assert _job("impb:_tick") is None
+
+        # 首次激活 B：B 的导入期任务恢复，且 A 不受影响
+        assert client.post("/__plugins/impb/activate").status_code == 200
+        assert _job("impb:_import_tick").next_run_time is not None
+        assert _job("impb:_tick").next_run_time is not None
+        assert _job("impa:_import_tick").next_run_time is not None
+
+        # B 的导入期任务可正常执行，使用 B 自己的令牌与缓存命名空间
+        _run_job_in_thread("impb:_import_tick")
+        rows = _cache_rows(store)
+        assert rows["plugin:impb:import_tick"] == ("plugin:impb", "impb")
+        runs = {item["task_id"]: item["status"] for item in store.list_task_runs()}
+        assert runs == {"impb:_import_tick": "success"}
+        # prune 不会误删导入期任务
+        task_ids = {item["task_id"] for item in store.list_tasks()}
+        assert {"impa:_import_tick", "impa:_tick", "impb:_import_tick", "impb:_tick"} <= task_ids
+
+        # 停用 B 再激活 A（已激活状态不变）不会唤醒 B；重新激活 B 恢复其全部任务
+        assert client.post("/__plugins/impb/deactivate").status_code == 200
+        assert _job("impb:_import_tick").next_run_time is None
+        assert _job("impb:_tick").next_run_time is None
+        assert client.post("/__plugins/impa/reactivate").status_code == 200
+        assert _job("impb:_import_tick").next_run_time is None
+        assert client.post("/__plugins/impb/reactivate").status_code == 200
+        assert _job("impb:_import_tick").next_run_time is not None
+        assert _job("impb:_tick").next_run_time is not None
+
+
+def test_nonstandard_prefix_and_websocket_routes_blocked_when_inactive(pool_env):
+    from starlette.websockets import WebSocketDisconnect
+
+    tmp_path, store, host, state = pool_env
+    plugin_dir = _write_extra_plugin(tmp_path, "oddp")
+    state["plugin_ids"].append("oddp")
+    app = create_pool_worker(
+        "pool-odd",
+        [_spec(tmp_path, "oddp", plugin_dir, host.issue_token("oddp"))],
+        ipc_socket=str(host.socket_path),
+        sandbox_dir=str(tmp_path / "plugin-pool" / "pool-odd"),
+    )
+
+    def _ws_rejected(client, path):
+        with pytest.raises(WebSocketDisconnect) as excinfo:
+            with client.websocket_connect(path) as ws:
+                ws.receive_json()
+        return excinfo.value.code
+
+    with TestClient(app) as client:
+        # 非 /api/plugins/<plugin_id> 前缀的路由：未激活即由路由依赖拦截
+        resp = client.get("/api/plugins/odd-oddp/ping")
+        assert resp.status_code == 503 and resp.json() == {"detail": "plugin deactivated"}
+        assert _ws_rejected(client, "/api/plugins/odd-oddp/ws") == 1013
+        assert _ws_rejected(client, "/api/plugins/oddp/ws") == 1013
+
+        assert client.post("/__plugins/oddp/activate").status_code == 200
+        assert client.get("/api/plugins/odd-oddp/ping").json() == {"pid": "oddp", "ctx": "oddp"}
+        with client.websocket_connect("/api/plugins/odd-oddp/ws") as ws:
+            assert ws.receive_json() == {"pid": "oddp", "ctx": "oddp"}
+        with client.websocket_connect("/api/plugins/oddp/ws") as ws:
+            assert ws.receive_json() == {"pid": "oddp"}
+
+        assert client.post("/__plugins/oddp/deactivate").status_code == 200
+        assert client.get("/api/plugins/odd-oddp/ping").status_code == 503
+        assert _ws_rejected(client, "/api/plugins/odd-oddp/ws") == 1013
+        assert _ws_rejected(client, "/api/plugins/oddp/ws") == 1013
+
+        assert client.post("/__plugins/oddp/reactivate").status_code == 200
+        assert client.get("/api/plugins/odd-oddp/ping").status_code == 200

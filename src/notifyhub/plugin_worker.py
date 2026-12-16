@@ -9,8 +9,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, WebSocketException, status
 from fastapi.responses import JSONResponse
+from starlette.requests import HTTPConnection
+from starlette.websockets import WebSocketClose
 
 from .controller.schedule import (
     pause_plugin_jobs,
@@ -250,7 +252,7 @@ def _cleanup_failed_modules(package_name: str):
 
 
 class _PoolRouteGuard:
-    """纯 ASGI 中间件：拦截 /api/plugins/<id>/...，停用插件返回 503，放行请求绑定插件上下文。"""
+    """纯 ASGI 中间件（前置快速拦截，HTTP 与 WebSocket）：拦截 /api/plugins/<id>/...，停用插件返回 503 / 关闭 1013，放行请求绑定插件上下文。"""
 
     def __init__(self, app, *, resolve, is_active):
         self.app = app
@@ -258,7 +260,8 @@ class _PoolRouteGuard:
         self._is_active = is_active
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http":
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
         path = scope.get("path") or ""
@@ -272,6 +275,9 @@ class _PoolRouteGuard:
             await self.app(scope, receive, send)
             return
         if not self._is_active(canonical):
+            if scope_type == "websocket":
+                await WebSocketClose(code=1013, reason="plugin deactivated")(scope, receive, send)
+                return
             response = JSONResponse({"detail": "plugin deactivated"}, status_code=503)
             await response(scope, receive, send)
             return
@@ -427,7 +433,12 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
     }
 
     def _request_binder(plugin_id: str):
-        async def _bind_request_plugin():
+        async def _bind_request_plugin(connection: HTTPConnection):
+            # 路由级双保险：覆盖非 /api/plugins/<id> 前缀与 WebSocket，停用插件一律拒绝
+            if not _is_active(plugin_id):
+                if connection.scope.get("type") == "websocket":
+                    raise WebSocketException(code=status.WS_1013_TRY_AGAIN_LATER, reason="plugin deactivated")
+                raise HTTPException(status_code=503, detail="plugin deactivated")
             # 请求级兜底绑定：中间件已绑定时保持不变；作用域仅限本次请求任务
             if current_plugin_id.get() is None:
                 current_plugin_id.set(plugin_id)
@@ -456,6 +467,10 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
             failed[plugin_id] = str(exc)
             entry["error"] = str(exc)
             _cleanup_failed_modules(entry.get("package_name") or plugin_package_name(plugin_id))
+
+    # 加载完成、调度器启动之前：所有插件均未激活，导入期注册的任务一律先置为暂停
+    for plugin_id in entries:
+        pause_plugin_jobs(plugin_id)
 
     def _resolve_target(target: str):
         """插件路由 URL 解析：别名（含 manifest_id）优先，其次规范 plugin_id。"""
@@ -523,6 +538,11 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
 
     activation_lock = asyncio.Lock()
 
+    def _pause_inactive_jobs(exclude=None):
+        for other, other_state in state.items():
+            if other != exclude and not _is_active(other):
+                pause_plugin_jobs(other)
+
     def _aliases(plugin_id: str) -> set[str]:
         return {plugin_id, entries[plugin_id]["manifest_id"]}
 
@@ -538,6 +558,8 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
         async with activation_lock:
             item = state[canonical]
             if not item["active"] and enabled(os.environ.get("PLUGIN_TASKS_ENABLED", "1")):
+                # 启动调度器之前先暂停其他未激活/失败插件的任务，消除导入期任务被误触发的时间窗
+                _pause_inactive_jobs(exclude=canonical)
                 if not item["setup_done"]:
                     start_scheduler()
                     await run_after_setup_hooks(logger, canonical, plugin_aliases=_aliases(canonical))
@@ -547,11 +569,9 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
                         )
                     item["setup_done"] = True
                 else:
-                    resume_plugin_jobs(canonical)
-                # 调度器全局启动后，确保尚未激活的同池插件任务保持暂停
-                for other, other_state in state.items():
-                    if other != canonical and not other_state["active"]:
-                        pause_plugin_jobs(other)
+                    start_scheduler()
+                # 无论首次还是再次激活，都只恢复本插件的全部任务（含导入期注册的任务）
+                resume_plugin_jobs(canonical)
             item["active"] = True
         return {"status": "ok", "plugin_id": canonical, "active": True}
 
