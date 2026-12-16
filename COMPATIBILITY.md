@@ -71,6 +71,22 @@ The route must bind the corresponding `emby_*` templates. `emby_url` is used to 
 - Mutating migrations acquire a cross-process file lock (`db/.main.db.migrate.lock`) and create an atomic SQLite Online Backup snapshot (`db/main.db.backup-v<from>-to-v<to>-<stamp>`, mode `0600`, retaining the latest 5 copies) beforehand, automatically restoring from that backup if any migration step fails.
 - Legacy `ast.literal_eval` read fallback remains preserved; unparseable or non-dict legacy `plugins.config` values are preserved losslessly as `{"_legacy_raw": "..."}` with warning logs.
 - Existing `/data/conf/config.json`, `/data/conf/notify_template.json`, `/data/conf/appearance.json`, and `/data/plugins/<plugin_id>` remain compatible.
+- `v3` (`task_runs_started_at_index`) is an additive, idempotent migration that only creates `idx_task_runs_started_at ON task_runs(started_at)`; no table or row is rewritten. It goes through the same lock + online backup flow (`main.db.backup-v<from>-to-v3-<stamp>`), so a `0.6.x` database upgrades directly `v1 -> v3` and a `0.7.0` database `v2 -> v3`.
+
+### `task_runs` retention (daily maintenance)
+
+- The daily maintenance job (`Store.maintain()`) now prunes `task_runs` in short batched transactions (at most 5000 rows per batch) and reports the deleted count as `task_runs` in its result.
+- Optional `config.json` keys under `app` (absent keys use defaults; invalid values fall back to defaults; out-of-range values are clamped):
+  - `task_run_retention_days`: default `14`, range `1..365` — runs whose `started_at` is older are deleted.
+  - `task_run_max_per_task`: default `500`, range `50..50000` — per `task_id`, only the newest N runs are kept.
+- Runs still in `running` status more than 1 day after `started_at` are marked `failed` with `error = 'interrupted or timed out'` and `finished_at` set to the maintenance time.
+- After pruning, maintenance runs `PRAGMA optimize` and, only when the database uses `auto_vacuum = INCREMENTAL`, `PRAGMA incremental_vacuum(2000)`. A blocking full `VACUUM` is never run automatically.
+- Maintenance and daily backups finish with `gc.collect()` plus `malloc_trim(0)` on glibc (silently skipped on macOS/musl). The container image sets `MALLOC_ARENA_MAX=2`.
+
+### Host IPC connection model
+
+- The host IPC server uses a bounded thread pool (default 16 workers, override via `NOTIFY_PLUGIN_IPC_MAX_WORKERS`) and HTTP/1.1 keep-alive with a 30 s socket idle timeout; connections beyond capacity are closed instead of spawning unbounded threads.
+- Worker-side `IPCStoreClient` reuses one keep-alive `httpx.Client` (closed in worker lifespan shutdown). Only idempotent `GET`/`PUT` calls are retried once on a fresh connection after a dropped keep-alive connection; `POST` (notifications, events, task runs) is never retried automatically.
 
 ### Gradual Host UDS IPC & worker sandbox isolation
 
