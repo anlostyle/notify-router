@@ -671,3 +671,164 @@ def test_pool_cli_subprocess_e2e(pool_env):
             process.kill()
         if process.stdout:
             process.stdout.close()
+
+
+def test_identifier_conflicts_never_hijack_links_or_aliases(pool_env):
+    """P1 manifest_id 与 P2 plugin_id 相同：后到者记为失败，不覆盖先到者的软链与别名。"""
+    tmp_path, store, host, state = pool_env
+    p1_dir = _write_plugin(tmp_path, "conflict_p1", "shared_x")
+    p2_dir = _write_plugin(tmp_path, "shared_x", "shared_x_own")
+    state["plugin_ids"] += ["conflict_p1", "shared_x"]
+    store.save_plugin_config("shared_x", "P1", {"token": "p1-cfg"})
+    pool_sandbox = tmp_path / "plugin-pool" / "pool-conflict"
+    # 模拟上次运行遗留：shared_x 软链曾指向 P2 目录，本次必须归还给先到者 P1
+    stale_p2_data = tmp_path / "plugin-data" / "shared_x"
+    stale_p2_data.mkdir(parents=True)
+    (pool_sandbox / "plugin-data").mkdir(parents=True)
+    (pool_sandbox / "plugin-data" / "shared_x").symlink_to(stale_p2_data, target_is_directory=True)
+    app = create_pool_worker(
+        "pool-conflict",
+        [
+            _spec(tmp_path, "conflict_p1", p1_dir, host.issue_token("conflict_p1", "shared_x")),
+            _spec(tmp_path, "shared_x", p2_dir, host.issue_token("shared_x", "shared_x_own")),
+            # 完全重复的 plugin_id 同样不得覆盖已有插件
+            _spec(tmp_path, "conflict_p1", p2_dir, "dup-token"),
+        ],
+        ipc_socket=str(host.socket_path),
+        sandbox_dir=str(pool_sandbox),
+    )
+    assert "_notifyhub_plugin_shared_x" not in sys.modules
+    p1_data = (tmp_path / "plugin-data" / "conflict_p1").resolve()
+    p1_conf = (tmp_path / "plugin-sandbox" / "conflict_p1" / "conf" / "shared_x").resolve()
+    assert (pool_sandbox / "plugin-data" / "shared_x").resolve() == p1_data
+    assert (pool_sandbox / "conf" / "shared_x").resolve() == p1_conf
+    assert not (pool_sandbox / "plugin-data" / "shared_x_own").exists()
+    assert not (pool_sandbox / "conf" / "shared_x_own").exists()
+
+    with TestClient(app) as client:
+        health = client.get("/__health").json()
+        assert health["plugins"]["conflict_p1"]["status"] == "ok"
+        assert health["plugins"]["shared_x"]["status"] == "failed"
+        assert "标识符冲突" in health["failed"]["shared_x"]
+        assert any(key.startswith("conflict_p1#duplicate-") for key in health["failed"])
+        assert "conflict_p1" not in health["failed"]
+        # 控制端点按规范 plugin_id 精确匹配：shared_x 指冲突失败的 P2，而非 P1 的别名
+        assert client.get("/__plugins/shared_x/health").status_code == 503
+        assert client.post("/__plugins/shared_x/activate").status_code == 503
+        assert client.get("/__plugins/conflict_p1/health").status_code == 200
+        assert client.post("/__plugins/conflict_p1/activate").status_code == 200
+        # P1 按 manifest_id 路由正常服务并读写自身目录
+        resp = client.get("/api/plugins/shared_x/probe")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["pid"] == "conflict_p1"
+        assert data["config"] == {"token": "p1-cfg"}
+    (pool_sandbox / "plugin-data" / "shared_x" / "via_alias.txt").write_text("p1", encoding="utf-8")
+    assert (p1_data / "via_alias.txt").read_text() == "p1"
+    assert (p1_data / "data.txt").read_text() == "conflict_p1"
+    assert not (stale_p2_data / "via_alias.txt").exists()
+
+
+def test_identifier_conflict_reverse_order(pool_env):
+    """先加载 plugin_id=shared_y，后到插件的 manifest_id=shared_y 冲突：后到者失败，先到者不受影响。"""
+    tmp_path, store, host, state = pool_env
+    owner_dir = _write_plugin(tmp_path, "shared_y", "shared_y")
+    late_dir = _write_plugin(tmp_path, "late_p", "shared_y")
+    state["plugin_ids"] += ["shared_y", "late_p"]
+    pool_sandbox = tmp_path / "plugin-pool" / "pool-rev"
+    app = create_pool_worker(
+        "pool-rev",
+        [
+            _spec(tmp_path, "shared_y", owner_dir, host.issue_token("shared_y")),
+            _spec(tmp_path, "late_p", late_dir, host.issue_token("late_p", "shared_y")),
+        ],
+        ipc_socket=str(host.socket_path),
+        sandbox_dir=str(pool_sandbox),
+    )
+    assert (pool_sandbox / "plugin-data" / "shared_y").resolve() == (tmp_path / "plugin-data" / "shared_y").resolve()
+    assert not (pool_sandbox / "plugin-data" / "late_p").exists()
+    with TestClient(app) as client:
+        health = client.get("/__health").json()
+        assert health["plugins"]["shared_y"]["status"] == "ok"
+        assert health["plugins"]["late_p"]["status"] == "failed"
+        assert "manifest_id=shared_y" in health["failed"]["late_p"]
+        assert client.post("/__plugins/shared_y/activate").status_code == 200
+        assert client.get("/api/plugins/shared_y/probe").json()["pid"] == "shared_y"
+
+
+def test_legacy_loader_path_keeps_system_task_ids(tmp_path, monkeypatch):
+    """非 Worker 旧路径（无 PLUGIN_ID、无 plugin_id_override）：不额外绑定上下文，任务 ID 仍为 system:<func>。"""
+    import asyncio
+
+    from fastapi import FastAPI
+
+    from notifyhub.plugin_loader import PluginLoader
+
+    monkeypatch.setenv("INSTALL_PLUGIN_REQUIREMENTS", "0")
+    monkeypatch.delenv("PLUGIN_ID", raising=False)
+    plugin_dir = tmp_path / "plugins" / "legacy_dir"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "manifest.json").write_text(json.dumps({"id": "legacy_manifest", "version": "1"}), encoding="utf-8")
+    (plugin_dir / "__init__.py").write_text(
+        """
+from notifyhub.controller.schedule import register_cron_job
+from notifyhub.plugin_pool_context import current_plugin_id
+from notifyhub.plugins.common import after_setup
+
+IMPORT_CTX = current_plugin_id.get()
+SETUP_CTX = []
+
+def legacy_import_job():
+    return None
+
+def legacy_setup_job():
+    return None
+
+register_cron_job("*/5 * * * *", "导入期任务", legacy_import_job)
+
+@after_setup("legacy_manifest", "旧版钩子")
+def _setup():
+    SETUP_CTX.append(current_plugin_id.get())
+    register_cron_job("*/5 * * * *", "钩子任务", legacy_setup_job)
+""",
+        encoding="utf-8",
+    )
+
+    class _FakeStore:
+        def get_plugin_data(self, plugin_id):
+            return None
+
+    # 隔离全局钩子表：旧版全量调用会执行全部钩子，避免其他测试遗留钩子干扰
+    saved_hooks = list(plugin_common._after_setup_hooks)
+    saved_owners = list(plugin_common._after_setup_owners)
+    plugin_common._after_setup_hooks.clear()
+    plugin_common._after_setup_owners.clear()
+    hooks_before = 0
+    previous_store = Server._store
+    Server.configure(None)
+    try:
+        loader = PluginLoader(FastAPI(), _FakeStore())
+        assert loader.load_one(plugin_dir, tmp_path / "runtime") is not None
+        module = sys.modules["_notifyhub_plugin_legacy_manifest"]
+        assert module.IMPORT_CTX is None
+        assert plugin_common._after_setup_owners[hooks_before:] == [None]
+        asyncio.run(plugin_common.run_after_setup_hooks(logging.getLogger("test.legacy")))
+        assert module.SETUP_CTX == [None]
+        ids = set(schedule.registered_task_ids("system"))
+        assert {"system:legacy_import_job", "system:legacy_setup_job"} <= ids
+        assert schedule.registered_task_ids("legacy_manifest") == []
+
+        # 设置了 PLUGIN_ID（单插件 Worker）时按 PLUGIN_ID 绑定，任务 ID 与 IPC 身份一致
+        monkeypatch.setenv("PLUGIN_ID", "legacy_dir")
+        asyncio.run(plugin_common.run_after_setup_hooks(logging.getLogger("test.legacy")))
+        assert module.SETUP_CTX == [None, "legacy_dir"]
+        assert schedule.registered_task_ids("legacy_dir") == ["legacy_dir:legacy_setup_job"]
+    finally:
+        for job_id in ("system:legacy_import_job", "system:legacy_setup_job"):
+            if schedule._scheduler.get_job(job_id):
+                schedule._scheduler.remove_job(job_id)
+        schedule.remove_plugin_jobs("legacy_dir")
+        plugin_common._after_setup_hooks[:] = saved_hooks
+        plugin_common._after_setup_owners[:] = saved_owners
+        sys.modules.pop("_notifyhub_plugin_legacy_manifest", None)
+        Server.configure(previous_store)

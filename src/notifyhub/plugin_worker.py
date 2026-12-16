@@ -305,12 +305,20 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
     claimed_conf: set[str] = set()
     claimed_data: set[str] = set()
 
-    for item in plugins_spec:
+    # 第一遍：全池标识符冲突预检。按配置顺序先到先得：plugin_id、manifest_id 与包名在全池唯一，
+    # 后出现的冲突插件直接记为失败并跳过，绝不覆盖已占用插件的软链、别名路由与 IPC 客户端。
+    prepared = []
+    reserved: dict[str, str] = {}
+    reserved_packages: dict[str, str] = {}
+    for index, item in enumerate(plugins_spec):
         plugin_id = str(item["plugin_id"])
-        if plugin_id in entries or plugin_id in failed:
-            logger.error("共享池 %s 中插件 ID 重复，忽略：%s", pool_id, plugin_id)
-            continue
         entry = {"plugin_id": plugin_id, "manifest_id": plugin_id, "version": "", "manifest": None}
+        if plugin_id in entries:
+            duplicate_key = f"{plugin_id}#duplicate-{index}"
+            message = f"插件 ID 与同池插件重复：{plugin_id}，已跳过"
+            logger.error("共享池 %s：%s", pool_id, message)
+            failed[duplicate_key] = message
+            continue
         try:
             plugin_dir = Path(item["plugin_dir"])
             manifest_data = json.loads((plugin_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -321,32 +329,57 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
                 plugin_dir=plugin_dir,
                 manifest_data=manifest_data,
             )
-            package_name = plugin_package_name(plugin_id)
-            if package_name in package_to_id:
-                raise RuntimeError(f"插件包名与同池插件冲突：{package_to_id[package_name]}")
+        except Exception as exc:
+            logger.exception("共享池 %s 读取插件清单失败：%s", pool_id, plugin_id)
+            failed[plugin_id] = str(exc)
+            entry["error"] = str(exc)
+            entries[plugin_id] = entry
+            continue
+        package_name = plugin_package_name(plugin_id)
+        conflicts = []
+        for label, name in (("plugin_id", plugin_id), ("manifest_id", manifest_id)):
+            owner = reserved.get(name)
+            if owner is not None:
+                conflicts.append(f"{label}={name} 已被同池插件 {owner} 占用")
+        if package_name in reserved_packages:
+            conflicts.append(f"包名 {package_name} 与同池插件 {reserved_packages[package_name]} 冲突")
+        if conflicts:
+            message = "标识符冲突：" + "；".join(dict.fromkeys(conflicts)) + "，已拒绝加载以免覆盖其软链与别名"
+            logger.error("共享池 %s 插件 %s %s", pool_id, plugin_id, message)
+            failed[plugin_id] = message
+            entry["error"] = message
+            entries[plugin_id] = entry
+            continue
+        for name in (plugin_id, manifest_id):
+            reserved[name] = plugin_id
+        reserved_packages[package_name] = plugin_id
+        entry["package_name"] = package_name
+        entries[plugin_id] = entry
+        prepared.append((item, entry))
+
+    # 第二遍：仅为通过预检的插件建立沙箱视图与独立 IPC 客户端
+    for item, entry in prepared:
+        plugin_id = entry["plugin_id"]
+        manifest_id = entry["manifest_id"]
+        try:
             token = item.get("ipc_token") or env_tokens.get(plugin_id)
             if not token:
                 raise RuntimeError("缺少插件 IPC 令牌")
-
             plugin_data = Path(item["plugin_data_dir"])
             plugin_data.mkdir(parents=True, exist_ok=True)
             single_sandbox = Path(item.get("sandbox_dir") or plugin_data)
             single_sandbox.mkdir(parents=True, exist_ok=True)
             runtime = Path(item["runtime_dir"]) if item.get("runtime_dir") else (plugin_data / "python")
-            entry.update(plugin_data=plugin_data, runtime=runtime, package_name=package_name)
+            entry.update(plugin_data=plugin_data, runtime=runtime)
 
-            # 共享池沙箱视图：仅暴露本插件自己的 conf/<id> 与 plugin-data/<id>
+            # 共享池沙箱视图：仅暴露本插件自己的 conf/<id> 与 plugin-data/<id>（预检已保证名称不冲突）
             for key in dict.fromkeys((plugin_id, manifest_id)):
-                if key in claimed_data and key != plugin_id:
-                    logger.warning("共享池 %s 中 plugin-data/%s 已被占用，跳过别名软链", pool_id, key)
-                elif _ensure_symlink(pool_sandbox / "plugin-data" / key, plugin_data):
+                if _ensure_symlink(pool_sandbox / "plugin-data" / key, plugin_data):
                     claimed_data.add(key)
-                if key in claimed_conf and key != plugin_id:
-                    logger.warning("共享池 %s 中 conf/%s 已被占用，跳过别名软链", pool_id, key)
-                elif _ensure_symlink(pool_sandbox / "conf" / key, single_sandbox / "conf" / key):
+                if _ensure_symlink(pool_sandbox / "conf" / key, single_sandbox / "conf" / key):
                     claimed_conf.add(key)
 
-            _copy_legacy_state(plugin_dir, plugin_data, manifest_data)
+            _copy_legacy_state(entry["plugin_dir"], plugin_data, entry["manifest_data"])
             clients[plugin_id] = IPCStoreClient(
                 ipc_socket,
                 token,
@@ -354,18 +387,13 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
                 plugin_data,
                 manifest_id=manifest_id,
             )
-            package_to_id[package_name] = plugin_id
-            # 规范插件 ID 优先于其他插件的 manifest 别名
+            package_to_id[entry["package_name"]] = plugin_id
             alias_to_id[plugin_id] = plugin_id
-            if manifest_id not in alias_to_id:
-                alias_to_id[manifest_id] = plugin_id
-            entries[plugin_id] = entry
+            alias_to_id[manifest_id] = plugin_id
         except Exception as exc:
             logger.exception("共享池 %s 准备插件失败：%s", pool_id, plugin_id)
             failed[plugin_id] = str(exc)
-            entries.pop(plugin_id, None)
             entry["error"] = str(exc)
-            entries[plugin_id] = entry
 
     # 清理上次运行遗留、已不属于本池插件的软链，避免继续暴露其他插件目录
     for folder, claimed in ((pool_sandbox / "conf", claimed_conf), (pool_sandbox / "plugin-data", claimed_data)):
@@ -430,10 +458,17 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
             _cleanup_failed_modules(entry.get("package_name") or plugin_package_name(plugin_id))
 
     def _resolve_target(target: str):
+        """插件路由 URL 解析：别名（含 manifest_id）优先，其次规范 plugin_id。"""
         canonical = alias_to_id.get(target)
         if canonical is None and target in entries:
             canonical = target
         return canonical
+
+    def _resolve_control(target: str):
+        """控制端点解析：规范 plugin_id 精确匹配优先，避免冲突失败插件被别名映射到其他插件。"""
+        if target in entries:
+            return target
+        return alias_to_id.get(target)
 
     def _is_active(plugin_id: str) -> bool:
         item = state.get(plugin_id)
@@ -478,7 +513,7 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
 
     @app.get("/__plugins/{plugin_id}/health")
     def plugin_health(plugin_id: str):
-        canonical = _resolve_target(plugin_id)
+        canonical = _resolve_control(plugin_id)
         if canonical is None:
             return JSONResponse({"detail": "plugin not found in pool"}, status_code=404)
         payload = _plugin_health(canonical)
@@ -492,7 +527,7 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
         return {plugin_id, entries[plugin_id]["manifest_id"]}
 
     async def _activate_impl(target: str):
-        canonical = _resolve_target(target)
+        canonical = _resolve_control(target)
         if canonical is None:
             return JSONResponse({"detail": "plugin not found in pool"}, status_code=404)
         if canonical in failed or not state[canonical]["loaded"]:
@@ -530,7 +565,7 @@ def create_pool_worker(pool_id, plugins_spec, *, ipc_socket, sandbox_dir):
 
     @app.post("/__plugins/{plugin_id}/deactivate")
     async def deactivate_plugin(plugin_id: str):
-        canonical = _resolve_target(plugin_id)
+        canonical = _resolve_control(plugin_id)
         if canonical is None:
             return JSONResponse({"detail": "plugin not found in pool"}, status_code=404)
         async with activation_lock:

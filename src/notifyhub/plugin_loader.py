@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -61,9 +62,15 @@ class PluginLoader:
         for cache in directory.rglob("__pycache__"):
             shutil.rmtree(cache, ignore_errors=True)
         plugin_id = str(manifest.get("id") or directory.name)
-        # 上下文绑定 ID：共享池用规范 ID；单插件 Worker 沿用 PLUGIN_ID（即 IPC 绑定身份），保证任务 ID 不变
-        canonical_id = str(plugin_id_override or os.environ.get("PLUGIN_ID") or plugin_id)
-        with bind_plugin_context(canonical_id):
+        # 上下文绑定 ID：共享池用规范 ID；单插件 Worker 沿用 PLUGIN_ID（即 IPC 绑定身份），保证任务 ID 不变。
+        # 两者都没有（非 Worker 旧路径）时不额外绑定，保持 current_plugin_id 原值与历史 system:<func> 任务 ID。
+        bind_id = plugin_id_override or os.environ.get("PLUGIN_ID") or None
+        canonical_id = str(bind_id or plugin_id)
+
+        def _context():
+            return bind_plugin_context(str(bind_id)) if bind_id else nullcontext()
+
+        with _context():
             data = self.store.get_plugin_data(plugin_id)
         if data and not data.get("status"):
             logger.info("plugin disabled: %s", plugin_id)
@@ -72,7 +79,7 @@ class PluginLoader:
         package_name = "_notifyhub_plugin_" + re.sub(r"\W+", "_", str(plugin_id_override or plugin_id))
         self.plugin_packages[package_name] = canonical_id
         init_file = directory / "__init__.py"
-        with bind_plugin_context(canonical_id):
+        with _context():
             if init_file.exists():
                 spec = importlib.util.spec_from_file_location(
                     package_name,
