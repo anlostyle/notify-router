@@ -179,6 +179,29 @@ API keys, Enterprise WeChat credentials, routes, and keywords. See
 [`plugins/README.md`](plugins/README.md) for the included plugins and required
 configuration.
 
+### Shared plugin worker pool (`PLUGIN_WORKER_MODE`)
+
+By default (`PLUGIN_WORKER_MODE=isolated`) every third-party plugin keeps its
+own worker process. Setting `PLUGIN_WORKER_MODE=shared` runs dependency-free,
+trusted plugins together in one supervised pool worker (`shared-default`) to save
+memory. Placement per plugin is decided in this order:
+
+1. `config.json` → `app.plugin_worker_overrides` (`{"<plugin id>": "isolated" | "shared"}`);
+2. `manifest.json` `"worker": "isolated"` (a manifest can only opt *out* of the pool);
+3. a non-empty `requirements.txt` → isolated automatically;
+4. the global `PLUGIN_WORKER_MODE` (invalid values fall back to `isolated`).
+
+Plugins whose `plugin_id`, manifest `id`, or import package name collide with an
+earlier pool member (directory-name order) fall back to an isolated worker. The
+pool keeps the same isolation guarantees: no console/API secrets in its
+environment, one IPC token per plugin passed only via environment, session
+cookies stripped by the proxy. Updating a pooled plugin starts a candidate pool,
+switches over blue/green and rolls back if the target plugin fails to load.
+If the pool crashes `PLUGIN_POOL_DEGRADE_AFTER` times (default `2`) within
+`PLUGIN_CIRCUIT_WINDOW`, all its plugins are split back into isolated workers so
+a faulty plugin trips its own circuit breaker. `GET /api/admin/plugins` reports
+`worker_mode` and `pool_id` for each plugin.
+
 ## Platform domains
 
 The 0.6 architecture keeps one deployable container while separating product

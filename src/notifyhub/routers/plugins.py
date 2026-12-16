@@ -50,6 +50,7 @@ def build_plugins_admin_router(ctx) -> APIRouter:
                 health_status = "healthy"
                 restart_count = 0
                 last_error = None
+                worker = {"worker_mode": "builtin", "pool_id": None}
             else:
                 runtime = "worker"
                 # 仅调用一次 status()，避免同一插件重复加锁查询状态
@@ -58,6 +59,8 @@ def build_plugins_admin_router(ctx) -> APIRouter:
                 health_status = status.get("health_status") or ("healthy" if running else "stopped")
                 restart_count = int(status.get("restart_count") or 0)
                 last_error = status.get("last_error")
+                info = getattr(supervisor, "worker_info", None)
+                worker = (info(plugin_id) if callable(info) else None) or {"worker_mode": "isolated", "pool_id": None}
             items.append(
                 {
                     **manifest,
@@ -67,6 +70,8 @@ def build_plugins_admin_router(ctx) -> APIRouter:
                     "health_status": health_status,
                     "restart_count": restart_count,
                     "last_error": last_error,
+                    "worker_mode": worker.get("worker_mode"),
+                    "pool_id": worker.get("pool_id"),
                 }
             )
         return items

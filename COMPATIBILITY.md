@@ -96,6 +96,18 @@ The route must bind the corresponding `emby_*` templates. `emby_url` is used to 
 - Worker `WORKDIR` points to `/data/plugin-sandbox/<plugin_id>` (mode `0700`) with a one-time idempotent migration of legacy `/data/conf/<plugin_id>`, while `PLUGIN_DATA_DIR` remains `/data/plugin-data/<plugin_id>`.
 - Hot reload uses graceful scheduler pause/resume (`/__deactivate` / `/__reactivate`) instead of `SIGSTOP`/`SIGCONT`, backed by a watchdog with exponential backoff and a circuit breaker (`health_status`, `restart_count`, `last_error`, exposed via `GET /api/admin/plugins`).
 
+### Shared plugin worker pool (opt-in)
+
+- `PLUGIN_WORKER_MODE` defaults to `isolated`; behaviour is unchanged unless it is explicitly set to `shared`. Invalid values log a warning and fall back to `isolated`.
+- Placement priority: runtime forced isolation after pool crash-loop degrade > `config.json` `app.plugin_worker_overrides` (keyed by plugin directory id or manifest id) > `manifest.json` `"worker": "isolated"` > non-empty `requirements.txt` (any non-comment line) > `PLUGIN_WORKER_MODE`. A manifest value of `"shared"` is ignored (no self-escalation).
+- Pool members with overlapping `plugin_id` / manifest `id` / import package name: the first in directory-name order stays pooled, later ones run isolated with a warning.
+- The pool worker runs `python -m notifyhub.plugin_worker --socket … --pool-config <socket_dir>/pool-<pool_id>-<nonce>.json`; the config file is `0600`, contains no tokens and is removed when the pool stops. Per-plugin IPC tokens are passed only via `NOTIFY_PLUGIN_POOL_TOKENS_JSON` (popped by the worker on start). `NH_PASSWORD`, `NH_USER`, `SESSION_SECRET`, `NOTIFY_API_TOKEN`, `NOTIFY_PLUGIN_IPC_TOKEN`, `PLUGIN_ID` and `PLUGIN_DATA_DIR` are not inherited. Pool `WORKDIR` is `/data/plugin-pool-sandbox/<pool_id>` (mode `0700`) containing only per-plugin `conf/<id>` and `plugin-data/<id>` links.
+- Blue/green reload: candidate pool → deactivate old pool members → activate candidate members → swap → terminate old pool and revoke its tokens by value (tokens of the new pool for the same `plugin_id` stay valid). If the target plugin (or any previously running member) fails to load or activate, the old pool is reactivated and the error propagates so the plugin store rolls back the directory.
+- `stop(plugin_id)` for a pooled plugin deactivates only that plugin (routes return `503`, jobs paused) and revokes its token; the pool is rebuilt without it once its directory is removed (uninstall), and terminated when no running members remain.
+- Pool watchdog: process exit or repeated `/__health` failures restart the pool with exponential backoff; `PLUGIN_POOL_DEGRADE_AFTER` (default `2`) crashes within `PLUGIN_CIRCUIT_WINDOW` split all members into isolated workers for the rest of the process lifetime, each with its own circuit breaker.
+- Pool logs are split by the `[plugin:<id>] ` prefix; unprefixed lines go to the pool buffer and are copied to every member log with a `[shared] ` marker. `PluginSupervisor.status()` keeps its five fields; `worker_info()` and `GET /api/admin/plugins` add `worker_mode` (`shared` / `isolated`, `builtin` for built-ins) and `pool_id`.
+- SDK `record_monitor` / `record_event` resolve the plugin id as explicit argument > current pool plugin context > `PLUGIN_ID` > `"plugin"`.
+
 ### Plugin store `schema_version: 1` integrity extensions
 
 - Store entries in `schema_version: 1` support optional `sha256` (archive bytes) and `content_sha256` (deterministic sorted POSIX directory tree hash) fields in 64-character lowercase hex, as well as optional `min_core_version`.
