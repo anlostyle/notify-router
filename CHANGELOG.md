@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.0 - 2026-12-16
+
+### 升级与迁移说明
+- 完全向后兼容 `0.7.x` 的 `/data` 目录布局、配置文件、对外 API 与插件隔离基线，默认插件运行模式仍为 `PLUGIN_WORKER_MODE=isolated`（每插件独享 Worker 子进程）。
+- 首次启动自动执行 SQLite schema v3 幂等迁移（升级前保留可回滚在线备份）：为 `task_runs(started_at)` 创建索引，并按保留天数（默认 14 天）与单任务上限（默认 200 条）分批清理历史任务执行记录，不触碰待投递与重试消息队列。
+- 如需大幅降低多插件场景下的容器内存占用，可在 `.env` 中显式配置 `PLUGIN_WORKER_MODE=shared` 开启插件共享 Worker 进程池；含非空 `requirements.txt` 或在 `manifest.json` 声明 `"worker": "isolated"` 的插件仍会自动独享独立进程，也可通过 `config.json` 的 `app.plugin_worker_overrides` 按插件粒度覆盖。
+
+### 内存瘦身与运行时优化
+- **任务台账自动清理与内存回收**：新增 `task_runs` 索引与维护期分批清理策略；Dockerfile 默认注入 `MALLOC_ARENA_MAX=2`，定期维护后在 Linux glibc 下触发 `malloc_trim(0)` 归还空闲堆内存。
+- **Host UDS IPC 性能与稳定性**：IPC 服务端改为有界线程池 + HTTP/1.1 Keep-Alive（满载时主动断开空闲长连接防止线程饥饿）；Worker 侧复用连接池并延迟导入 `Store` 模块，同步根治 `httpcore` 1.0.x 并发连接复用偶发 `ReadTimeout`。
+
+### 插件共享 Worker 进程模式（可选）
+- **共享池运行时**：支持多零依赖受信任插件同池运行；引入 `PoolIPCRouter`（`ContextVar` 优先 + 24 帧调用栈兜底，拒绝未归属与跨插件越权访问）、按插件独立 IPC 令牌（经 `NOTIFY_PLUGIN_POOL_TOKENS_JSON` 传入并即刻清除，池配置 `0600` 无明文令牌）、`0700` 池沙箱与全池标识符冲突预检。
+- **精细隔离与双保险拦截**：支持按插件过滤 `after_setup` 钩子、导入期定时任务预暂停与首次激活精准恢复、停用插件 HTTP 503 与 WebSocket 1013 双层拦截、以及 `[plugin:<id>]` 前缀日志分流与敏感文本脱敏。
+- **Supervisor 蓝绿切换与自愈降级**：支持共享池蓝绿热重载（新池验活 → 停用旧池 → 激活新池 → 原子切换 → 按旧令牌值精准吊销，升级失败保持旧池并触发目录回滚）、单插件停用/卸载池重建、以及窗口内连续崩溃达阈值（`PLUGIN_POOL_DEGRADE_AFTER`，默认 2 次）自动将整池拆回独享进程保活；`GET /api/admin/plugins` 新增 `worker_mode` 与 `pool_id` 字段。
+
 ## 0.7.0 - 2026-12-12
 
 ### 升级与迁移说明

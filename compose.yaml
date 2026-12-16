@@ -1,6 +1,6 @@
 services:
   notify-router:
-    image: ${NOTIFY_IMAGE:-anlostyle/notify-router}:${NOTIFY_VERSION:-0.7.0}
+    image: ${NOTIFY_IMAGE:-anlostyle/notify-router}:${NOTIFY_VERSION:-0.8.0}
     build: .
     container_name: notify-router
     ports:
@@ -17,6 +17,7 @@ services:
       ACCESS_LOG: ${ACCESS_LOG:-0}
       INSTALL_PLUGIN_REQUIREMENTS: ${INSTALL_PLUGIN_REQUIREMENTS:-1}
       PLUGIN_TASKS_ENABLED: ${PLUGIN_TASKS_ENABLED:-1}
+      PLUGIN_WORKER_MODE: ${PLUGIN_WORKER_MODE:-isolated}
       ADMIN_RESTART_ENABLED: ${ADMIN_RESTART_ENABLED:-1}
       TZ: ${TZ:-Asia/Shanghai}
     restart: unless-stopped
