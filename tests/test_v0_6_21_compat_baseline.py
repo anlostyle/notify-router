@@ -87,16 +87,20 @@ def test_v0_6_21_store_loads_all_domains_without_data_loss(tmp_path):
     assert store.get_plugin_config("demo_legacy") == meta["plugin_configs"]["demo_legacy"]
     assert store.get_plugin_config("demo_json") == meta["plugin_configs"]["demo_json"]
     assert len(store.list_plugin_configs()) == 2
-    migration_backups = list((tmp_path / "db").glob("main.db.backup-v1-to-v2-*"))
+    migration_backups = list((tmp_path / "db").glob("main.db.backup-v1-to-v3-*"))
     assert len(migration_backups) == 1
     assert stat.S_IMODE(migration_backups[0].stat().st_mode) == 0o600
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         migrations = [
             (r["version"], r["name"])
             for r in db.execute("SELECT version, name FROM schema_migrations ORDER BY version").fetchall()
         ]
-        assert migrations == [(1, "baseline_0_6_x"), (2, "plugins_config_to_json")]
+        assert migrations == [
+            (1, "baseline_0_6_x"),
+            (2, "plugins_config_to_json"),
+            (3, "task_runs_started_at_index"),
+        ]
         plugin_cols = {row["name"]: row for row in db.execute("PRAGMA table_info(plugins)").fetchall()}
         assert plugin_cols["config"]["type"].upper() == "TEXT"
         for row in db.execute("SELECT plugin_id, config FROM plugins").fetchall():
@@ -305,14 +309,14 @@ def test_v0_6_21_repeated_restarts_are_idempotent(tmp_path):
         assert (tmp_path / "conf" / "appearance.json").read_bytes() == meta["appearance_bytes"]
         assert (tmp_path / "conf" / "security.json").read_bytes() == meta["security_bytes"]
         assert _status_counts(store) == {"pending": 1, "retry": 2, "sent": 1, "failed": 1}
-        assert len(list((tmp_path / "db").glob("main.db.backup-v1-to-v2-*"))) == 1
+        assert len(list((tmp_path / "db").glob("main.db.backup-v1-to-v3-*"))) == 1
         with store.connect() as db:
             assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
             assert [
                 r["version"]
                 for r in db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
-            ] == [1, 2]
+            ] == [1, 2, 3]
 
 
 def test_v0_6_21_legacy_validator_and_atomic_migrator_zero_loss(tmp_path):

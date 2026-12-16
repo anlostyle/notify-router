@@ -97,13 +97,14 @@ def test_fresh_db_initializes_latest_schema_without_backup(tmp_path):
     assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
 
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         rows = db.execute(
             "SELECT version, name, applied_at, checksum FROM schema_migrations ORDER BY version"
         ).fetchall()
         assert [(r["version"], r["name"]) for r in rows] == [
             (1, "baseline_0_6_x"),
             (2, "plugins_config_to_json"),
+            (3, "task_runs_started_at_index"),
         ]
         assert all(r["applied_at"] and r["checksum"] for r in rows)
         cols = _column_info(db, "plugins")
@@ -124,7 +125,7 @@ def test_legacy_v06_db_migrates_with_online_backup_and_preserves_ids(tmp_path):
 
     store = Store(tmp_path)
 
-    backups = list((tmp_path / "db").glob("main.db.backup-v1-to-v2-*"))
+    backups = list((tmp_path / "db").glob("main.db.backup-v1-to-v3-*"))
     assert len(backups) == 1
     assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
 
@@ -139,7 +140,7 @@ def test_legacy_v06_db_migrates_with_online_backup_and_preserves_ids(tmp_path):
 
     # 验证迁移后主库结构、主键、时间戳与标准 JSON 数据
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         assert _column_info(db, "plugins")["config"]["type"].upper() == "TEXT"
         rows = {
             row["plugin_id"]: dict(row)
@@ -216,7 +217,7 @@ def test_failed_migration_rolls_back_and_restores_backup(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="injected migration failure"):
         prepare_db(db_path)
 
-    backups = list((tmp_path / "db").glob("main.db.backup-v1-to-v2-*"))
+    backups = list((tmp_path / "db").glob("main.db.backup-v1-to-v3-*"))
     assert len(backups) == 1
     assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
 
@@ -229,11 +230,11 @@ def test_failed_migration_rolls_back_and_restores_backup(tmp_path, monkeypatch):
         assert rows == {"p1": "{'k': 'v1'}", "p2": "{'k': 'v2'}"}
         assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 1
 
-    # 移除故障注入后再次启动，应从 v1 自动完成 v2 迁移
+    # 移除故障注入后再次启动，应从 v1 自动完成 v2、v3 迁移
     monkeypatch.undo()
     store = Store(tmp_path)
     with store.connect() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         assert _column_info(db, "plugins")["config"]["type"].upper() == "TEXT"
     assert store.get_plugin_config("p1") == {"k": "v1"}
     assert store.get_plugin_config("p2") == {"k": "v2"}
@@ -288,8 +289,8 @@ def test_migration_is_idempotent_across_repeated_startups(tmp_path):
         store = Store(tmp_path)
         assert store.get_plugin_config("p1") == {"k": "v1"}
         with store.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
-            assert db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 2
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 3
             assert db.execute("SELECT COUNT(*) FROM plugins").fetchone()[0] == 1
 
     backups = list((tmp_path / "db").glob("main.db.backup-v*"))
@@ -369,8 +370,8 @@ def test_concurrent_prepare_db_is_serialized_by_flock(tmp_path):
         for fut in futures:
             fut.result()
 
-    backups = list((tmp_path / "db").glob("main.db.backup-v1-to-v2-*"))
+    backups = list((tmp_path / "db").glob("main.db.backup-v1-to-v3-*"))
     assert len(backups) == 1
     with connect(db_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         assert json.loads(db.execute("SELECT config FROM plugins WHERE plugin_id='p1'").fetchone()[0]) == {"k": "v1"}

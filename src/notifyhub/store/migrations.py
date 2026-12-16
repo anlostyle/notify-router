@@ -188,6 +188,17 @@ def _schema_statements(plugins_config_type: str) -> list[str]:
     ]
 
 
+# v3 起新增的索引语句（不并入 v1 基线语句，保持各版本迁移语义清晰）。
+_V3_INDEX_STATEMENTS: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_task_runs_started_at ON task_runs(started_at)",
+)
+
+
+def _latest_schema_statements() -> list[str]:
+    """生成最新版本全量建表与索引语句（新库初始化与存量库补表共用）。"""
+    return [*_schema_statements("TEXT"), *_V3_INDEX_STATEMENTS]
+
+
 def _checksum(version: int, name: str, spec: str) -> str:
     payload = f"{version}:{name}:{spec}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
@@ -292,6 +303,25 @@ def _migrate_v2_plugins_config_to_json(db: sqlite3.Connection) -> None:
     db.execute("ALTER TABLE plugins_new RENAME TO plugins")
 
 
+def _migrate_v3_task_runs_started_at_index(db: sqlite3.Connection) -> None:
+    """为 `task_runs(started_at)` 建立索引，支撑按保留期分批清理任务执行记录（幂等）。"""
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            duration_ms INTEGER,
+            error TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    for stmt in _V3_INDEX_STATEMENTS:
+        db.execute(stmt)
+
+
 @dataclass(frozen=True)
 class Migration:
     """单个数据库结构版本迁移定义。"""
@@ -314,6 +344,12 @@ MIGRATIONS: tuple[Migration, ...] = (
         name="plugins_config_to_json",
         checksum=_checksum(2, "plugins_config_to_json", "plugins.config=TEXT NOT NULL;json"),
         apply=_migrate_v2_plugins_config_to_json,
+    ),
+    Migration(
+        version=3,
+        name="task_runs_started_at_index",
+        checksum=_checksum(3, "task_runs_started_at_index", "index idx_task_runs_started_at ON task_runs(started_at)"),
+        apply=_migrate_v3_task_runs_started_at_index,
     ),
 )
 
@@ -444,7 +480,7 @@ def _initialize_fresh_db(db: sqlite3.Connection) -> None:
     db.execute("BEGIN IMMEDIATE")
     try:
         db.execute(SCHEMA_MIGRATIONS_DDL)
-        for stmt in _schema_statements("TEXT"):
+        for stmt in _latest_schema_statements():
             db.execute(stmt)
         for migration in MIGRATIONS:
             _record_migration(db, migration)
@@ -477,7 +513,7 @@ def _ensure_latest_tables_exist(db: sqlite3.Connection) -> None:
     db.execute("BEGIN IMMEDIATE")
     try:
         db.execute(SCHEMA_MIGRATIONS_DDL)
-        for stmt in _schema_statements("TEXT"):
+        for stmt in _latest_schema_statements():
             db.execute(stmt)
         db.execute("COMMIT")
     except Exception:
