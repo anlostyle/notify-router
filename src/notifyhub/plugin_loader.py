@@ -15,6 +15,8 @@ from pathlib import Path
 from fastapi import APIRouter
 from fastapi.staticfiles import StaticFiles
 
+from .plugin_pool_context import bind_plugin_context
+
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,8 @@ class PluginLoader:
         self.app = app
         self.store = store
         self.manifests = []
+        # 包名 -> 规范插件 ID，供共享池 IPC 路由与日志前缀识别调用来源
+        self.plugin_packages = {}
 
     def load(self):
         for directory in sorted(self.store.plugins_dir.iterdir()):
@@ -35,7 +39,13 @@ class PluginLoader:
                 logger.exception("plugin load failed: %s", directory.name)
         return self.manifests
 
-    def load_one(self, directory, target=None):
+    def load_one(self, directory, target=None, *, plugin_id_override=None, route_dependencies=None):
+        """加载单个插件。
+
+        plugin_id_override：共享池模式下的规范插件 ID（决定包名与上下文绑定）；
+        route_dependencies：挂载插件路由时附加的依赖（共享池用于在请求进入时绑定插件上下文）。
+        两者均为可选，未传时与原单插件行为一致。
+        """
         if target is not None:
             target = Path(target)
         elif hasattr(self.store, "data_dir"):
@@ -51,34 +61,42 @@ class PluginLoader:
         for cache in directory.rglob("__pycache__"):
             shutil.rmtree(cache, ignore_errors=True)
         plugin_id = str(manifest.get("id") or directory.name)
-        data = self.store.get_plugin_data(plugin_id)
+        # 上下文绑定 ID：共享池用规范 ID；单插件 Worker 沿用 PLUGIN_ID（即 IPC 绑定身份），保证任务 ID 不变
+        canonical_id = str(plugin_id_override or os.environ.get("PLUGIN_ID") or plugin_id)
+        with bind_plugin_context(canonical_id):
+            data = self.store.get_plugin_data(plugin_id)
         if data and not data.get("status"):
             logger.info("plugin disabled: %s", plugin_id)
             return None
         self._install_requirements(directory, target)
-        package_name = "_notifyhub_plugin_" + re.sub(r"\W+", "_", plugin_id)
+        package_name = "_notifyhub_plugin_" + re.sub(r"\W+", "_", str(plugin_id_override or plugin_id))
+        self.plugin_packages[package_name] = canonical_id
         init_file = directory / "__init__.py"
-        if init_file.exists():
-            spec = importlib.util.spec_from_file_location(
-                package_name,
-                init_file,
-                submodule_search_locations=[str(directory)],
-            )
-            package = importlib.util.module_from_spec(spec)
-            sys.modules[package_name] = package
-            spec.loader.exec_module(package)
-        else:
-            package = types.ModuleType(package_name)
-            package.__path__ = [str(directory)]
-            sys.modules[package_name] = package
-        modules = [package]
-        for info in pkgutil.walk_packages([str(directory)], prefix=package_name + "."):
-            modules.append(importlib.import_module(info.name))
+        with bind_plugin_context(canonical_id):
+            if init_file.exists():
+                spec = importlib.util.spec_from_file_location(
+                    package_name,
+                    init_file,
+                    submodule_search_locations=[str(directory)],
+                )
+                package = importlib.util.module_from_spec(spec)
+                sys.modules[package_name] = package
+                spec.loader.exec_module(package)
+            else:
+                package = types.ModuleType(package_name)
+                package.__path__ = [str(directory)]
+                sys.modules[package_name] = package
+            modules = [package]
+            for info in pkgutil.walk_packages([str(directory)], prefix=package_name + "."):
+                modules.append(importlib.import_module(info.name))
         seen = set()
         for module in modules:
             for name, value in vars(module).items():
                 if name.endswith("router") and isinstance(value, APIRouter) and id(value) not in seen:
-                    self.app.include_router(value, prefix="/api/plugins")
+                    if route_dependencies:
+                        self.app.include_router(value, prefix="/api/plugins", dependencies=list(route_dependencies))
+                    else:
+                        self.app.include_router(value, prefix="/api/plugins")
                     seen.add(id(value))
                     logger.info("plugin route loaded: %s.%s", plugin_id, name)
         frontend = directory / "frontend"
