@@ -20,7 +20,8 @@ from .controller.server import Server
 from .plugin_ipc import IPCStoreClient
 from .plugin_loader import PluginLoader
 from .plugins.common import run_after_setup_hooks
-from .store import Store, enabled
+# 仅导入轻量公共工具；Store 只在非 IPC 兼容分支按需延迟导入，避免 IPC Worker 加载持久化层
+from .store.common import enabled
 
 
 logger = logging.getLogger("notifyhub.plugin-worker")
@@ -101,6 +102,8 @@ def create_worker(
         sandbox.chmod(0o700)
         _migrate_legacy_conf(resolved_data_dir, sandbox, plugin_id, manifest_id)
         runtime = Path(runtime_dir) if runtime_dir is not None else (resolved_data_dir / "plugin-runtime" / plugin_id / "python")
+        from .store import Store
+
         store = Store(resolved_data_dir)
 
     legacy_state_paths = {"state.json", "plugin_state.json"}
@@ -127,8 +130,16 @@ def create_worker(
 
     @asynccontextmanager
     async def lifespan(_app):
-        yield
-        stop_scheduler()
+        try:
+            yield
+        finally:
+            stop_scheduler()
+            close = getattr(store, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.debug("关闭插件 Store 客户端时忽略异常", exc_info=True)
 
     app.router.lifespan_context = lifespan
 

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
+import socket
 import socketserver
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -20,6 +23,14 @@ from .store.common import enabled, localnow
 logger = logging.getLogger(__name__)
 
 MAX_IPC_BODY_BYTES = 10 * 1024 * 1024
+# IPC 服务端有界线程池默认并发上限（可通过构造参数或环境变量覆盖）
+DEFAULT_IPC_MAX_WORKERS = 16
+IPC_MAX_WORKERS_ENV = "NOTIFY_PLUGIN_IPC_MAX_WORKERS"
+# 单连接 socket 超时：Keep-Alive 空闲连接超时后自动释放工作线程
+DEFAULT_IPC_REQUEST_TIMEOUT = 30.0
+# 仅对明确幂等的方法在“空闲长连接被服务端先行断开”时重建连接重试一次；POST 严禁重试
+IDEMPOTENT_RETRY_METHODS = frozenset({"GET", "PUT"})
+_RETRYABLE_TRANSPORT_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 ROUTE_PUBLIC_FIELDS = (
     "route_id",
     "route_name",
@@ -42,12 +53,96 @@ class IPCIdentity:
         return {self.plugin_id, self.manifest_id}
 
 
-class _IPCUnixStreamServer(socketserver.ThreadingUnixStreamServer):
+def _resolve_max_workers(value: int | None) -> int:
+    if value is None:
+        raw = os.environ.get(IPC_MAX_WORKERS_ENV, "").strip()
+        try:
+            value = int(raw) if raw else DEFAULT_IPC_MAX_WORKERS
+        except ValueError:
+            logger.warning("环境变量 %s 非法（%r），使用默认值 %s", IPC_MAX_WORKERS_ENV, raw, DEFAULT_IPC_MAX_WORKERS)
+            value = DEFAULT_IPC_MAX_WORKERS
+    return max(1, min(int(value), 256))
+
+
+class _IPCUnixStreamServer(socketserver.UnixStreamServer):
+    """基于有界 `ThreadPoolExecutor` 的 UDS 服务端。
+
+    - 同时处理的连接最多 `max_workers` 个，另允许 `max_pending` 个连接排队；超限连接直接关闭，
+      不会无界创建线程，也不会让服务线程崩溃；
+    - 连接繁忙（在途连接数达到线程上限）时，Handler 在响应后主动关闭 Keep-Alive，及时让出线程；
+    - `server_close()` 会主动断开全部在途连接并回收线程池。
+    """
+
     allow_reuse_address = True
-    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, *, max_workers: int, max_pending: int | None = None):
+        self.max_workers = max(1, int(max_workers))
+        self.max_pending = self.max_workers * 4 if max_pending is None else max(0, int(max_pending))
+        self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="plugin-ipc")
+        self._slots = threading.BoundedSemaphore(self.max_workers + self.max_pending)
+        self._conn_lock = threading.Lock()
+        self._connections: set = set()
+        self._closing = False
+        super().__init__(server_address, handler_class)
+
+    @property
+    def inflight(self) -> int:
+        """已接收且尚未结束（处理中 + 排队中）的连接数。"""
+        with self._conn_lock:
+            return len(self._connections)
+
+    def is_saturated(self) -> bool:
+        return self.inflight >= self.max_workers
+
+    def process_request(self, request, client_address):
+        if self._closing or not self._slots.acquire(blocking=False):
+            logger.warning("插件 IPC 连接数已达上限（%s 处理 + %s 排队），拒绝新连接", self.max_workers, self.max_pending)
+            self.shutdown_request(request)
+            return
+        with self._conn_lock:
+            self._connections.add(request)
+        try:
+            self._executor.submit(self._process_request_worker, request, client_address)
+        except RuntimeError:
+            # 线程池已关闭：释放名额并关闭连接
+            self._forget(request)
+            self.shutdown_request(request)
+
+    def _forget(self, request):
+        with self._conn_lock:
+            if request not in self._connections:
+                return
+            self._connections.discard(request)
+        self._slots.release()
+
+    def _process_request_worker(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            self._forget(request)
 
     def handle_error(self, request, client_address):
         logger.debug("插件 IPC 连接处理异常（客户端可能已断开）", exc_info=True)
+
+    def server_close(self):
+        self._closing = True
+        super().server_close()
+        with self._conn_lock:
+            pending = list(self._connections)
+        for conn in pending:
+            # 主动断开在途/排队连接，使阻塞在读取上的工作线程立即退出
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _normalize_entity_key(plugin_id: str, raw_key: Any) -> str:
@@ -86,9 +181,20 @@ def _sanitize_channels(channels: list[dict] | None) -> list[dict]:
 class PluginIPCHost:
     """运行在独立后台线程中的 Host 侧 UDS HTTP/JSON IPC 服务端。"""
 
-    def __init__(self, store, socket_path: str | Path):
+    def __init__(
+        self,
+        store,
+        socket_path: str | Path,
+        *,
+        max_workers: int | None = None,
+        max_pending: int | None = None,
+        request_timeout: float = DEFAULT_IPC_REQUEST_TIMEOUT,
+    ):
         self.store = store
         self.socket_path = Path(socket_path)
+        self.max_workers = _resolve_max_workers(max_workers)
+        self.max_pending = max_pending
+        self.request_timeout = float(request_timeout)
         self._tokens_lock = threading.Lock()
         self._tokens: dict[str, IPCIdentity] = {}
         self._lifecycle_lock = threading.Lock()
@@ -107,6 +213,8 @@ class PluginIPCHost:
 
             class Handler(BaseHTTPRequestHandler):
                 protocol_version = "HTTP/1.1"
+                # socket 超时：Keep-Alive 空闲连接超时后自动关闭并释放线程
+                timeout = host.request_timeout
 
                 def address_string(self):
                     return "uds-client"
@@ -114,15 +222,20 @@ class PluginIPCHost:
                 def log_message(self, format, *args):
                     logger.debug("plugin-ipc: " + format, *args)
 
-                def _send_json(self, status_code: int, payload: dict[str, Any]):
+                def _send_json(self, status_code: int, payload: dict[str, Any], *, close: bool = False):
+                    # 仅在客户端显式要求关闭、请求体未完整消费/异常、或服务端繁忙时关闭连接
+                    if close or self.server.is_saturated():
+                        self.close_connection = True
                     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                     self.send_response(status_code)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(raw)))
-                    self.send_header("Connection", "close")
+                    if self.close_connection:
+                        self.send_header("Connection", "close")
+                    else:
+                        self.send_header("Connection", "keep-alive")
                     self.end_headers()
                     self.wfile.write(raw)
-                    self.close_connection = True
 
                 def _read_json_body(self) -> dict[str, Any]:
                     raw_len = self.headers.get("Content-Length")
@@ -140,18 +253,38 @@ class PluginIPCHost:
                     return parsed
 
                 def _handle(self, method: str):
+                    try:
+                        self._handle_inner(method)
+                    except (BrokenPipeError, ConnectionResetError):
+                        self.close_connection = True
+                    except Exception:
+                        logger.exception("插件 IPC 请求处理异常 (%s %s)", method, self.path)
+                        self.close_connection = True
+                        try:
+                            self._send_json(500, {"detail": "internal ipc error"}, close=True)
+                        except OSError:
+                            pass
+
+                def _handle_inner(self, method: str):
                     token = self.headers.get("X-Plugin-Token", "")
                     identity = host.resolve_token(token)
                     if identity is None:
-                        self._send_json(401, {"detail": "unauthorized"})
+                        # 未读取请求体，必须关闭连接以免残留字节污染下一请求
+                        self._send_json(401, {"detail": "unauthorized"}, close=True)
                         return
                     parsed = urlparse(self.path)
                     query = parse_qs(parsed.query)
-                    try:
-                        body = self._read_json_body() if method in {"POST", "PUT", "PATCH"} else {}
-                    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        self._send_json(400, {"detail": str(exc)})
-                        return
+                    if method in {"POST", "PUT", "PATCH"}:
+                        try:
+                            body = self._read_json_body()
+                        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            self._send_json(400, {"detail": str(exc)}, close=True)
+                            return
+                    else:
+                        body = {}
+                        if (self.headers.get("Content-Length") or "0").strip() not in {"", "0"}:
+                            # 非预期携带请求体的 GET：不消费请求体，响应后关闭连接
+                            self.close_connection = True
                     status_code, payload = host._dispatch(method, parsed.path, query, body, identity)
                     self._send_json(status_code, payload)
 
@@ -164,7 +297,12 @@ class PluginIPCHost:
                 def do_PUT(self):
                     self._handle("PUT")
 
-            server = _IPCUnixStreamServer(str(self.socket_path), Handler)
+            server = _IPCUnixStreamServer(
+                str(self.socket_path),
+                Handler,
+                max_workers=self.max_workers,
+                max_pending=self.max_pending,
+            )
             self.socket_path.chmod(0o600)
             thread = threading.Thread(
                 target=server.serve_forever,
@@ -403,6 +541,8 @@ class IPCStoreClient:
         self.manifest_id = str(manifest_id or plugin_id)
         self.plugin_data_dir = Path(plugin_data_dir)
         self._timeout = float(timeout)
+        self._client_lock = threading.Lock()
+        self._client: httpx.Client | None = None
 
     def _new_client(self) -> httpx.Client:
         return httpx.Client(
@@ -410,11 +550,35 @@ class IPCStoreClient:
             base_url="http://host-ipc",
             headers={"X-Plugin-Token": self.token},
             timeout=self._timeout,
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=20.0),
         )
 
+    def _shared_client(self) -> httpx.Client:
+        """线程安全地获取可复用的长连接客户端（按需惰性创建）。"""
+        with self._client_lock:
+            if self._client is None:
+                self._client = self._new_client()
+            return self._client
+
+    def close(self):
+        """关闭复用的长连接客户端；之后如再发起调用会按需重新建立连接。"""
+        with self._client_lock:
+            client, self._client = self._client, None
+        if client is not None:
+            client.close()
+
     def _request(self, method: str, path: str, *, params=None, json_body=None) -> httpx.Response:
-        with self._new_client() as client:
-            return client.request(method, path, params=params, json=json_body)
+        method = method.upper()
+        try:
+            return self._shared_client().request(method, path, params=params, json=json_body)
+        except _RETRYABLE_TRANSPORT_ERRORS as exc:
+            # POST 等非幂等请求严禁自动重试，避免通知重复投递
+            if method not in IDEMPOTENT_RETRY_METHODS:
+                raise
+            logger.debug("插件 IPC 长连接已被断开（%s），重建连接后重试一次 %s %s", type(exc).__name__, method, path)
+        # 使用全新连接重试一次，避免再次取到连接池中的失效连接
+        with self._new_client() as retry_client:
+            return retry_client.request(method, path, params=params, json=json_body)
 
     @staticmethod
     def _raise_for_status(response: httpx.Response):
