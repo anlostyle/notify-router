@@ -170,6 +170,41 @@ def test_maintain_caps_task_runs_per_task_in_batches(tmp_path):
         assert db.execute("SELECT COUNT(*) FROM task_runs WHERE task_id='b:quiet'").fetchone()[0] == 10
 
 
+def test_maintain_caps_interleaved_task_ids_independently(tmp_path):
+    store = Store(tmp_path)
+    _set_app(store, task_run_retention_days=30, task_run_max_per_task=50)
+    store._maintenance.prune_batch_size = 4
+    store._maintenance.prune_batch_pause = 0
+    counts = {"c:a": 130, "c:b": 75, "c:c": 50, "c:d": 3}
+    rows = []
+    # 多任务交错插入，id 不连续，验证按各自 cutoff_id 精确保留
+    for i in range(max(counts.values())):
+        for task_id, total in counts.items():
+            if i < total:
+                rows.append((task_id, "success", _ts(NOW - timedelta(hours=1, seconds=i)), None))
+    _insert_runs(store, rows)
+    with store.connect() as db:
+        expected = {
+            task_id: [
+                r[0]
+                for r in db.execute(
+                    "SELECT id FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 50", (task_id,)
+                )
+            ]
+            for task_id in counts
+        }
+
+    result = store.maintain(NOW)
+
+    assert result["task_runs"] == (130 - 50) + (75 - 50)
+    with store.connect() as db:
+        for task_id in counts:
+            kept = [r[0] for r in db.execute("SELECT id FROM task_runs WHERE task_id=? ORDER BY id DESC", (task_id,))]
+            assert kept == expected[task_id]
+    # 再次维护幂等，不再删除
+    assert store.maintain(NOW)["task_runs"] == 0
+
+
 @pytest.mark.parametrize(
     ("raw_days", "raw_max", "expected_days", "expected_max"),
     [
@@ -327,6 +362,65 @@ def test_ipc_host_reuses_keepalive_connection(ipc_env):
         assert resp.startswith(b"HTTP/1.1 200")
         assert b"Connection: close" in resp
         assert sock.recv(1) == b""
+
+
+def test_ipc_host_conservative_mode_prevents_keepalive_starvation(ipc_env):
+    _store, make_host = ipc_env
+    host = make_host(max_workers=4, max_pending=0)
+    assert host._server.is_saturated() is False
+    token = host.issue_token("plugin_a")
+    held = []
+    try:
+        # 第 1 条长连接：低于保守阈值（4 // 2 = 2），保持 keep-alive
+        first = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        first.settimeout(5)
+        first.connect(str(host.socket_path))
+        held.append(first)
+        resp = _raw_request(first, token)
+        assert b"Connection: keep-alive" in resp
+        # 第 2 条空闲连接：只连不发，持续占用一个工作线程
+        second = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        second.connect(str(host.socket_path))
+        held.append(second)
+        deadline = time.time() + 5
+        while host._server.inflight < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        assert host._server.inflight == 2
+        assert host._server.is_saturated() is True
+
+        # 新连接不被饿死：立即得到响应，且响应后被主动关闭以归还线程
+        for _ in range(3):
+            started = time.time()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as fresh:
+                fresh.settimeout(5)
+                fresh.connect(str(host.socket_path))
+                resp = _raw_request(fresh, token)
+                assert resp.startswith(b"HTTP/1.1 200")
+                assert b"Connection: close" in resp
+                assert fresh.recv(1) == b""
+            assert time.time() - started < 2
+
+        # 已有长连接在保守模式下的下一次响应也会被关闭
+        resp = _raw_request(first, token)
+        assert b"Connection: close" in resp
+        assert first.recv(1) == b""
+    finally:
+        for sock in held:
+            sock.close()
+
+
+def test_ipc_client_pool_limits():
+    client = IPCStoreClient("/tmp/nh-unused.sock", "t", "p", "/tmp/nh-unused")
+    http_client = client._new_client()
+    try:
+        pool = http_client._transport._pool
+        assert pool._max_connections == 4
+        assert pool._max_keepalive_connections == 1
+        assert pool._keepalive_expiry == 10.0
+    finally:
+        http_client.close()
+    assert plugin_ipc.DEFAULT_IPC_MAX_WORKERS == 24
+    assert plugin_ipc.DEFAULT_IPC_REQUEST_TIMEOUT == 15.0
 
 
 def test_ipc_host_max_workers_env_override(ipc_env, monkeypatch):

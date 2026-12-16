@@ -190,27 +190,33 @@ class MaintenanceService:
                 if pause:
                     time.sleep(pause)
 
-            # 第二阶段：单任务条数上限兜底，按 task_id 保留最新 max_per_task 条
-            while True:
-                with db:
-                    deleted = db.execute(
-                        """DELETE FROM task_runs WHERE id IN (
-                               SELECT id FROM (
-                                   SELECT id, ROW_NUMBER() OVER (
-                                       PARTITION BY task_id ORDER BY id DESC
-                                   ) AS rn
-                                   FROM task_runs
-                               )
-                               WHERE rn > ?
-                               LIMIT ?
-                           )""",
-                        (max_per_task, batch_size),
-                    ).rowcount
-                pruned += max(0, deleted)
-                if deleted < batch_size:
-                    break
-                if pause:
-                    time.sleep(pause)
+            # 第二阶段：单任务条数上限兜底。逐个 task_id 借助 idx_task_runs_task_id(task_id, id DESC)
+            # 定位保留阈值 cutoff_id，再按 id 升序分批短事务删除更旧的记录，避免全表窗口排序。
+            task_ids = [row[0] for row in db.execute("SELECT DISTINCT task_id FROM task_runs").fetchall()]
+            for task_id in task_ids:
+                row = db.execute(
+                    "SELECT id FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?",
+                    (task_id, max_per_task - 1),
+                ).fetchone()
+                if row is None:
+                    continue
+                cutoff_id = row[0]
+                while True:
+                    with db:
+                        deleted = db.execute(
+                            """DELETE FROM task_runs WHERE id IN (
+                                   SELECT id FROM task_runs
+                                   WHERE task_id = ? AND id < ?
+                                   ORDER BY id ASC
+                                   LIMIT ?
+                               )""",
+                            (task_id, cutoff_id, batch_size),
+                        ).rowcount
+                    pruned += max(0, deleted)
+                    if deleted < batch_size:
+                        break
+                    if pause:
+                        time.sleep(pause)
         finally:
             db.close()
         if pruned:

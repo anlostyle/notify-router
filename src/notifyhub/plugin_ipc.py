@@ -24,11 +24,13 @@ logger = logging.getLogger(__name__)
 
 MAX_IPC_BODY_BYTES = 10 * 1024 * 1024
 # IPC 服务端有界线程池默认并发上限（可通过构造参数或环境变量覆盖）
-DEFAULT_IPC_MAX_WORKERS = 16
+DEFAULT_IPC_MAX_WORKERS = 24
 IPC_MAX_WORKERS_ENV = "NOTIFY_PLUGIN_IPC_MAX_WORKERS"
 # 单连接 socket 超时：Keep-Alive 空闲连接超时后自动释放工作线程
-DEFAULT_IPC_REQUEST_TIMEOUT = 30.0
+DEFAULT_IPC_REQUEST_TIMEOUT = 15.0
 # 仅对明确幂等的方法在“空闲长连接被服务端先行断开”时重建连接重试一次；POST 严禁重试
+# Worker 侧连接池：单 Worker 只保留 1 条 UDS 长连接即可消除短连接线程暴涨
+IPC_CLIENT_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=1, keepalive_expiry=10.0)
 IDEMPOTENT_RETRY_METHODS = frozenset({"GET", "PUT"})
 _RETRYABLE_TRANSPORT_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 ROUTE_PUBLIC_FIELDS = (
@@ -69,7 +71,7 @@ class _IPCUnixStreamServer(socketserver.UnixStreamServer):
 
     - 同时处理的连接最多 `max_workers` 个，另允许 `max_pending` 个连接排队；超限连接直接关闭，
       不会无界创建线程，也不会让服务线程崩溃；
-    - 连接繁忙（在途连接数达到线程上限）时，Handler 在响应后主动关闭 Keep-Alive，及时让出线程；
+    - 在途连接数达到线程数一半时进入保守模式，Handler 在响应后主动关闭 Keep-Alive，避免空闲长连接占满线程池；
     - `server_close()` 会主动断开全部在途连接并回收线程池。
     """
 
@@ -92,7 +94,8 @@ class _IPCUnixStreamServer(socketserver.UnixStreamServer):
             return len(self._connections)
 
     def is_saturated(self) -> bool:
-        return self.inflight >= self.max_workers
+        """在途连接达到线程数一半即进入保守模式：响应后关闭 Keep-Alive，为新连接预留空闲线程。"""
+        return self.inflight >= max(1, self.max_workers // 2)
 
     def process_request(self, request, client_address):
         if self._closing or not self._slots.acquire(blocking=False):
@@ -545,12 +548,12 @@ class IPCStoreClient:
         self._client: httpx.Client | None = None
 
     def _new_client(self) -> httpx.Client:
+        # 注意：传入自定义 transport 时 httpx 会忽略 Client(limits=...)，连接池限制必须设置在 transport 上
         return httpx.Client(
-            transport=httpx.HTTPTransport(uds=str(self.socket_path)),
+            transport=httpx.HTTPTransport(uds=str(self.socket_path), limits=IPC_CLIENT_LIMITS),
             base_url="http://host-ipc",
             headers={"X-Plugin-Token": self.token},
             timeout=self._timeout,
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=20.0),
         )
 
     def _shared_client(self) -> httpx.Client:
