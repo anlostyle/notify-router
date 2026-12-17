@@ -102,6 +102,16 @@
       "archive_url": "https://github.com/anlostyle/notify-router/archive/d0ddbda01cb3c62e30933884b6e96041dc19db8e.zip",
       "subdir": "notify-router-d0ddbda01cb3c62e30933884b6e96041dc19db8e/plugins/wx_nextemby_card",
       "content_sha256": "dae0b25056cb79d60617dfdf7c59536671a92357953bcefbb46b2d25243c79fb"
+    },
+    {
+      "id": "wx-mediary-invite",
+      "name": "Mediary 邀请助手",
+      "version": "0.1.0",
+      "description": "通过企业微信让 Mediary 内置媒体服务生成一次性注册邀请链接，回复可直接转发给朋友的注册信息。",
+      "author": "Claude",
+      "archive_url": "https://github.com/anlostyle/notify-router/archive/a4918546e596a5bafe65995f19fb37ba189e9ec8.zip",
+      "subdir": "notify-router-a4918546e596a5bafe65995f19fb37ba189e9ec8/plugins/wx_mediary_invite",
+      "content_sha256": "e672b77e1aa1b3d61bb535b51becfb2d1761642870f48d82ec1976584f4b4ae1"
     }
   ]
 }
