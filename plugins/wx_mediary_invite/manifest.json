@@ -1,0 +1,94 @@
+{
+  "id": "wx-mediary-invite",
+  "name": "Mediary 邀请助手",
+  "description": "通过企业微信让 Mediary 内置媒体服务生成一次性注册邀请链接，回复可直接转发给朋友的注册信息。",
+  "author": "Claude",
+  "logo": "",
+  "thumbnailurl": "",
+  "version": "0.1.0",
+  "schema_version": 2,
+  "capabilities": [
+    "integration.provider",
+    "ui.page"
+  ],
+  "documentation": {
+    "summary": "通过企业微信自建应用让 Mediary 生成一次性注册邀请链接。每个邀请单独回复一条可直接转发给朋友的注册说明，最后附一条批次汇总。Mediary 的邀请链接只能用一次，有效期 1 小时到 30 天；注册出来的账号本身不会到期。",
+    "setup": [
+      "确认 Mediary「媒体服务 → 用户 → 外网与邀请域名」已填好 HTTPS 外网地址，邀请链接会用这个地址生成。",
+      "Mediary 地址填 Notify Router 能访问到的地址；两者不在同一台机器时填 Mediary 的公网 HTTPS 域名。",
+      "Mediary Token 填管理员登录 Token 或外部 Agent Token（请求头 Authorization: Bearer）。它能管理 Mediary，只填在插件配置里，不要外传。",
+      "企业微信可以沿用已有的自建应用：把应用「接收消息」的 URL 改成下方「回调地址」，CorpID、Secret、AgentID、Token、EncodingAESKey 与原插件保持一致即可。新建应用时按 NextEmby 卡密助手的同样步骤配置可信 IP 与回调。",
+      "「授权 UserID」可以先留空：在企业微信里给应用随便发一条消息，它会回复你的 UserID，填进来保存即可。多人时用逗号分隔。"
+    ],
+    "usage": [
+      "邀请：生成 1 个注册链接，有效期和媒体库用默认值。「卡密」「发卡」也可以，旧习惯「卡密1」同样有效。",
+      "邀请 3张 72小时：指定个数和有效期，有效期也可以写 3天。",
+      "邀请 国产剧集 欧美剧集：只开放这几个媒体库（库名与 Mediary 一致），不写库名时开放全部库并自动包含以后新增的库。",
+      "库存：查看还没被使用、未过期的邀请。链接只在生成时返回一次，库存里看不到链接本身。",
+      "记录：查看最近被使用的邀请，以及按注册时间对应到的用户名。",
+      "作废 批次号 / 作废 #编号：让未使用的邀请立即失效；已被使用的邀请会保留，不影响已注册的账号。",
+      "帮助：显示命令说明和当前默认值。"
+    ],
+    "callbacks": [
+      {
+        "name": "企业微信接收消息 URL",
+        "method": "GET / POST",
+        "url": "{site_url}/api/plugins/wx-mediary-invite/chat"
+      }
+    ],
+    "examples": [
+      {
+        "title": "企业微信里发送",
+        "code": "邀请 2张 3天"
+      },
+      {
+        "title": "每个邀请的回复（默认文案）",
+        "code": "🎬 站点名称 邀请\n注册链接：https://media.example.com/invite/xxxx\n有效期：3 天内注册（12-20 20:47 前），链接仅限 1 人使用\n可看内容：全部媒体库\nEmby 服务器：https://media.example.com\n打开注册链接，设置用户名和密码即可。"
+      },
+      {
+        "title": "最后一条汇总",
+        "code": "✅ 站点名称 已生成 2 个邀请（3 天 · 全部媒体库）\n批次：20261217-204700\n作废请发：作废 20261217-204700"
+      }
+    ],
+    "notes": [
+      "只响应「授权 UserID」里的成员；其他人会收到无权限提示，插件不会去调用 Mediary。",
+      "企业微信回调超时重试时，同一条消息（MsgId）只处理一次，不会重复生成邀请。",
+      "「单次最多生成张数」最大 20，默认 10。",
+      "发卡文案可在配置里修改，可用变量：{site} {invite_url} {hours} {hours_text} {expire_at} {scope} {server_url} {batch_id} {id}。某一行用到的变量为空时，整行省略。",
+      "批次由插件记录在 /data/plugin-data/wx-mediary-invite/batches.json；Mediary 网页里手动创建的邀请没有批次，可用「作废 #编号」处理。",
+      "Mediary 的账号没有到期时间，需要停用时请在 Mediary「媒体服务 → 用户」里手动关闭。"
+    ]
+  },
+  "path": "/wx-mediary-invite",
+  "configField": [
+    {"fieldName": "allowed_users", "fieldType": "string", "label": "授权 UserID", "helpText": "企业微信成员 UserID，多个用逗号分隔；留空时拒绝所有人，并回复发送者自己的 UserID", "defaultValue": ""},
+    {"fieldName": "site_name", "fieldType": "string", "label": "站点名称", "helpText": "显示在文案 {site} 中", "defaultValue": ""},
+    {"fieldName": "mediary_base_url", "fieldType": "string", "label": "Mediary 地址", "helpText": "例如 https://media.example.com，需要 Notify Router 能访问到", "defaultValue": ""},
+    {"fieldName": "mediary_token", "fieldType": "password", "label": "Mediary Token", "helpText": "管理员 Token 或外部 Agent Token（Authorization: Bearer）", "defaultValue": ""},
+    {"fieldName": "server_url", "fieldType": "string", "label": "Emby 服务器地址", "helpText": "可选；留空时使用 Mediary 外网地址", "defaultValue": ""},
+    {"fieldName": "default_hours", "fieldType": "number", "label": "默认链接有效期（小时）", "helpText": "1 到 720，命令里没写有效期时使用", "defaultValue": "72"},
+    {"fieldName": "max_count", "fieldType": "number", "label": "单次最多生成张数", "helpText": "防止误输入，最大 20", "defaultValue": "10"},
+    {"fieldName": "card_template", "fieldType": "text", "label": "发卡文案", "helpText": "可用变量：{site} {invite_url} {hours} {hours_text} {expire_at} {scope} {server_url} {batch_id} {id}；某行变量为空时整行省略；留空用默认文案", "defaultValue": ""},
+    {"fieldName": "qywx_base_url", "fieldType": "string", "label": "企业微信 API 地址", "helpText": "官方地址：https://qyapi.weixin.qq.com", "defaultValue": "https://qyapi.weixin.qq.com"},
+    {"fieldName": "sCorpID", "fieldType": "string", "label": "企业微信 CorpID", "defaultValue": ""},
+    {"fieldName": "sCorpsecret", "fieldType": "password", "label": "企业微信 Secret", "defaultValue": ""},
+    {"fieldName": "sAgentid", "fieldType": "string", "label": "企业微信 AgentID", "defaultValue": ""},
+    {"fieldName": "sToken", "fieldType": "string", "label": "企业微信回调 Token", "defaultValue": ""},
+    {"fieldName": "sEncodingAESKey", "fieldType": "password", "label": "企业微信 EncodingAESKey", "defaultValue": ""}
+  ],
+  "helpTextField": [
+    {
+      "fieldType": "title",
+      "value": "企业微信回调地址"
+    },
+    {
+      "fieldType": "code",
+      "value": "{site_url}/api/plugins/wx-mediary-invite/chat"
+    },
+    {
+      "fieldType": "text",
+      "value": "邀请 / 邀请 3张 72小时 / 邀请 国产剧集；库存、记录、作废 批次号、帮助。完整步骤见「插件说明」。"
+    }
+  ],
+  "frontend_page": {}
+}
